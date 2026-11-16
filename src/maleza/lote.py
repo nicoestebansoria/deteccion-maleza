@@ -1,4 +1,5 @@
 """Preparación del ortomosaico: reproyección a UTM, lectura del perímetro del lote y recorte (sin UI)."""
+import hashlib
 import os
 import re
 import zipfile
@@ -14,8 +15,9 @@ from rasterio.features import geometry_mask
 from rasterio.vrt import WarpedVRT
 from rasterio.warp import calculate_default_transform
 from rasterio.windows import Window, from_bounds
-from shapely.geometry import box
+from shapely.geometry import box, shape
 
+DRAWN_LABEL = "Recorte manual"
 PERIMETER_FILTER = "Perímetro (*.zip *.shp *.gpkg *.geojson *.json *.kml)"
 ROWS = 1024  # el recorte se escribe por franjas de filas para no cargar todo el orto en memoria
 NAME_COLUMNS = ("lote", "nombre", "name", "lot", "parcela", "potrero")  # columnas que nombran al lote, por prioridad
@@ -67,6 +69,18 @@ def read_lots(path):
     order = sorted(range(len(lots)), key=lambda i: [int(t) if t.isdigit() else t.lower()
                                                     for t in re.split(r"(\d+)", lots["nombre"].iloc[i])])
     return lots.iloc[order].reset_index(drop=True)
+
+
+def drawn_lot(geometry):
+    """Capa de un lote con el polígono dibujado en el mapa (dict GeoJSON en WGS84). Devuelve (id, capa): el id sale de
+    la forma, así dos dibujos distintos nunca comparten el archivo recortado."""
+    geom = shape(geometry).buffer(0)
+    if geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon"):
+        raise ValueError("El polígono dibujado no tiene superficie.")
+    series = gpd.GeoSeries([geom], crs="EPSG:4326")
+    ha = float(series.to_crs(series.estimate_utm_crs()).area.iloc[0]) / 1e4
+    lots = gpd.GeoDataFrame({"nombre": [DRAWN_LABEL], "ha": [ha]}, geometry=[geom], crs="EPSG:4326")
+    return f"recorte_manual_{hashlib.sha1(geom.wkb).hexdigest()[:10]}", lots
 
 
 def lot_perimeter(path, lots, i):

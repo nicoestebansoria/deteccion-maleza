@@ -40,7 +40,7 @@ entrenamiento corriendo: en ese caso `uv run maleza app` falla, porque Windows b
 Panel de controles a la izquierda (pestañas **Detección** y **Entrenamiento**) y mapa a la derecha.
 El mapa usa Leaflet y el satélite de Esri, así que necesita internet para el fondo.
 
-1. **Ortomosaico:** se elige de `data/orthos` (o `data/uploads`) o con **Abrir…** desde cualquier carpeta
+1. **Ortomosaico:** la app arranca vacía; se elige con **Abrir…** desde cualquier carpeta
    (no se copia). La app avisa si la
    resolución difiere mucho de la de entrenamiento (5 cm/px). Si el CRS está en grados, reproyecta sola una
    copia a su zona UTM en `outputs/<orto>/<orto>_UTM.tif` y trabaja con ella; el original no se toca.
@@ -48,6 +48,8 @@ El mapa usa Leaflet y el satélite de Esri, así que necesita internet para el f
      cualquier CRS, sueltos o dentro de un ZIP con una sola capa. Cada elemento del archivo es un lote: si hay varios,
      aparece un desplegable (el nombre sale de la columna `Lote`, `Nombre` o `Name`) y queda elegido solo el lote
      que cubre el ortomosaico. Se puede cambiar a mano; el mapa muestra todos con su nombre y el elegido en celeste.
+   - **Dibujar recorte en el mapa** (opcional): se marca un polígono con clicks, o un rectángulo desde la barra del
+     mapa. Reemplaza al perímetro cargado y se aplica igual que él.
    - **Recortar** aplica el recorte: nada se recorta hasta tocarlo. El orto recortado queda en
      `outputs/<orto>/recortes/<orto>__<lote>.tif` y, si ya existe y está al día, se reutiliza. La detección, el verde
      y el mapa usan ese recorte, y las cajas y los polígonos finales se recortan exactamente al perímetro. Aplicar

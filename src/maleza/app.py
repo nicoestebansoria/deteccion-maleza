@@ -18,7 +18,7 @@ from pathlib import Path
 import torch  # noqa: F401
 import rasterio
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtWebEngineCore import QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -26,13 +26,14 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from maleza import review as rv
-from maleza.lote import (PERIMETER_FILTER, best_lot, clip_ortho, clip_to_perimeter, clipped_path, is_fresh,
-                         lot_perimeter, perimeter_in, read_lots, reproject_to_utm, utm_path)
-from maleza.mapa import available_weights, build_map, list_orthos, ortho_info, ortho_preview
+from maleza.lote import (DRAWN_LABEL, PERIMETER_FILTER, best_lot, clip_ortho, clip_to_perimeter, clipped_path,
+                         drawn_lot, is_fresh, lot_perimeter, perimeter_in, read_lots, reproject_to_utm, utm_path)
+from maleza.mapa import DRAWN_PREFIX, PASS_PREFIX, available_weights, build_map, ortho_info, ortho_preview
 from maleza.polygonize import clip_border, green_components, ortho_footprint, polygonize_green
 from maleza.predict import detect_ortho, load_model
 from maleza.prescripcion import (DEFAULT_MONITOR, PROFILES, UNITS, adapt_to_monitor, build_prescription,
-                                 export_for_monitor, min_patch_m2, n_polygons, over_limit, safe_name, summary)
+                                 export_for_monitor, min_patch_m2, n_polygons, over_limit, pass_heading, safe_name,
+                                 summary)
 from maleza.tiles import TileServer
 from maleza.train import launch_training, run_status
 
@@ -66,6 +67,18 @@ class Task(QObject):
             self.done.emit(self.fn(self.progress.emit))
         except Exception:
             self.failed.emit(traceback.format_exc())
+
+
+class MapPage(QWebEnginePage):
+    """Recibe del mapa el polígono dibujado (ver mapa._DrawBridge)."""
+    drawn = Signal(str)
+    pass_drawn = Signal(str)  # flecha A -> B de la dirección de la pasada
+
+    def javaScriptConsoleMessage(self, level, message, line, source):
+        if message.startswith(DRAWN_PREFIX):
+            self.drawn.emit(message[len(DRAWN_PREFIX):])
+        elif message.startswith(PASS_PREFIX):
+            self.pass_drawn.emit(message[len(PASS_PREFIX):])
 
 
 class NoWheelSlider(QSlider):
@@ -266,6 +279,8 @@ class MainWindow(QMainWindow):
         self.rx_base_lock = threading.Lock()
         self.poly_busy = self.poly_pending = False
         self.map_name, self.map_n = None, 0
+        self.pass_line = None      # ((latA, lonA), (latB, lonB)) dirección de la pasada marcada en el mapa
+        self.pass_picking = False  # se está marcando la flecha
 
         self.setWindowTitle("Detección de malezas en ortomosaicos")
         self.resize(1500, 920)
@@ -278,6 +293,10 @@ class MainWindow(QMainWindow):
         tabs.setMinimumWidth(380)
 
         self.view = QWebEngineView()
+        page = MapPage(self.view)
+        page.drawn.connect(self.on_drawn)
+        page.pass_drawn.connect(self.on_pass_drawn)
+        self.view.setPage(page)
         # el mapa es un .html local que carga Leaflet y el satélite de internet
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self.view.setHtml("<body style='font-family:sans-serif;color:#777;padding:2em'>"
@@ -320,6 +339,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self.ortho_combo = QComboBox()
         self.ortho_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.ortho_combo.setPlaceholderText("Abrí un ortomosaico…")
         self.open_btn = QPushButton("Abrir…")
         self.open_btn.setToolTip("Elegir un GeoTIFF de cualquier carpeta (no se copia)")
         row.addWidget(self.ortho_combo, 1)
@@ -334,7 +354,12 @@ class MainWindow(QMainWindow):
         self.ortho_msg = label("", "warn")
         self.ortho_msg.hide()
         bl.addWidget(self.ortho_msg)
-        bl.addWidget(label("<b>Perímetro del lote</b>"))
+        bl.addWidget(label("<b>Perímetro o recorte manual</b>"))
+        self.draw_btn = QPushButton("Dibujar recorte en el mapa")
+        self.draw_btn.setToolTip("Marcá el borde con clicks y cerrá en el primer punto. También podés elegir el rectángulo "
+                                 "en la barra del mapa. Un dibujo nuevo reemplaza al perímetro cargado.")
+        self.draw_btn.setEnabled(False)
+        bl.addWidget(self.draw_btn)
         row = QHBoxLayout()
         self.perim_btn = QPushButton("Cargar perímetro…")
         self.perim_btn.setToolTip("ZIP, SHP, GPKG, GeoJSON o KML con el contorno del lote. Con Recortar, el ortomosaico "
@@ -413,18 +438,28 @@ class MainWindow(QMainWindow):
         rc = self.cfg.get("prescripcion", {})
         self.rx_box = box = QGroupBox("4. Prescripción")
         bl = QVBoxLayout(box)
-        self.s_buf_pos = FloatSlider("Buffer positivo (m)", 0.0, 20.0, 0.5, rc.get("buffer_pos_m", 2.0),
-                                     "Agranda cada polígono antes de unirlos: las manchas a menos del doble de esta "
-                                     "distancia quedan en una misma zona.")
-        self.s_buf_neg = FloatSlider("Buffer negativo (m)", 0.0, 20.0, 0.5, rc.get("buffer_neg_m", 1.0),
-                                     "Achica las zonas ya unidas. Igual al positivo: solo une y cierra huecos. "
-                                     "Menor: deja un margen de seguridad alrededor de la maleza.")
+        self.s_buffer = FloatSlider("Buffer (m)", 0.0, 20.0, 0.5, rc.get("buffer_m", 1.0),
+                                    "Agranda cada polígono el doble de este valor, une los que se tocan y reduce este "
+                                    "valor. Queda un margen de esta medida alrededor de la maleza.")
+        bl.addWidget(self.s_buffer)
+        self.c_grid = QCheckBox("Usar grilla cuadrada")
+        self.c_grid.setToolTip("La maleza se pasa a bloques cuadrados alineados al norte: toda celda que toca maleza "
+                               "se aplica entera, así que aumenta la superficie aplicada.")
+        bl.addWidget(self.c_grid)
+        self.s_grid = FloatSlider("Tamaño de celda (m)", 1.0, 20.0, 1.0, rc.get("grilla_m", 5.0),
+                                  "Lado de cada bloque de la grilla. Se aplica después del buffer.")
+        bl.addWidget(self.s_grid)
+        self.heading_btn = QPushButton("Marcar dirección de la pasada en el mapa (A → B)")
+        self.heading_btn.setToolTip("Click en el punto A y después en el B, hacia donde avanza la máquina. Las columnas de "
+                                    "la grilla quedan paralelas a la flecha. Esc cancela.")
+        bl.addWidget(self.heading_btn)
+        self.heading_lbl = label("", "hint")
+        bl.addWidget(self.heading_lbl)
         self.c_bg = QCheckBox("Agregar fondo al resto del lote")
         self.c_bg.setToolTip("Marcado: el resto del lote (perímetro cargado o, si no hay, el área del orto) lleva su "
                              "propia dosis. Sin marcar: el archivo lleva solo la zona de maleza. Los perfiles que se "
                              "cargan como límite nunca llevan fondo.")
-        for w in (self.s_buf_pos, self.s_buf_neg, self.c_bg):
-            bl.addWidget(w)
+        bl.addWidget(self.c_bg)
         self.rx_table = QTableWidget(2, 3)
         self.rx_table.setHorizontalHeaderLabels(["Zona", "rx", "ha"])
         self.rx_table.verticalHeader().hide()
@@ -467,12 +502,6 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.rx_monitor)
         self.rx_monitor_note = label("", "hint")
         bl.addWidget(self.rx_monitor_note)
-        self.c_grid = QCheckBox("Usar grilla cuadrada")
-        self.c_grid.setToolTip("La maleza se pasa a bloques cuadrados alineados al norte: toda celda que toca maleza "
-                               "se aplica entera, así que aumenta la superficie aplicada.")
-        bl.addWidget(self.c_grid)
-        self.s_grid = FloatSlider("Tamaño de celda (m)", 1.0, 20.0, 1.0, rc.get("grilla_m", 5.0))
-        bl.addWidget(self.s_grid)
         self.c_machine = QCheckBox("Agrandar manchones chicos según la máquina")
         self.c_machine.setToolTip("Sin marcar, los manchones quedan como están.")
         bl.addWidget(self.c_machine)
@@ -516,6 +545,7 @@ class MainWindow(QMainWindow):
         self.ortho_combo.currentIndexChanged.connect(self.on_selection_changed)
         self.open_btn.clicked.connect(self.open_ortho)
         self.perim_btn.clicked.connect(self.load_perimeter)
+        self.draw_btn.clicked.connect(self.start_drawing)
         self.perim_clear.clicked.connect(self.clear_perimeter)
         self.lots_combo.currentIndexChanged.connect(self.on_lot_changed)
         self.clip_btn.clicked.connect(self.apply_clip)
@@ -529,15 +559,19 @@ class MainWindow(QMainWindow):
         self.c_orphans.toggled.connect(self.s_orphan_area.setEnabled)
         self.c_orphans.toggled.connect(self.s_orphan_peak.setEnabled)
         self.c_boxes.toggled.connect(lambda *_: self.render_map())
-        for s in (self.s_buf_pos, self.s_buf_neg, self.s_section, self.s_speed, self.s_delay):
+        for s in (self.s_buffer, self.s_section, self.s_speed, self.s_delay):
             s.valueChanged.connect(self._rx_changed)
         for s in (self.s_section, self.s_speed, self.s_delay):
             s.valueChanged.connect(self._update_patch_note)
             s.setEnabled(False)
             self.c_machine.toggled.connect(s.setEnabled)
-        self.s_grid.setEnabled(False)
+        for w in (self.s_grid, self.heading_btn, self.heading_lbl):
+            w.setEnabled(False)
+            self.c_grid.toggled.connect(w.setEnabled)
         self.s_grid.valueChanged.connect(self._rx_changed)
-        self.c_grid.toggled.connect(self.s_grid.setEnabled)
+        self.heading_btn.clicked.connect(self.start_pass)
+        self.c_grid.toggled.connect(self._grid_toggled)
+        self._update_heading_label()
         self.c_grid.toggled.connect(self._rx_changed)
         self.c_machine.toggled.connect(self._update_patch_note)
         self.c_machine.toggled.connect(self._rx_changed)
@@ -564,8 +598,6 @@ class MainWindow(QMainWindow):
             self.weights_msg.setText(f"No encontré modelos en {runs_dir}. Copiá tu best.pt a "
                                      "runs/<nombre>/weights/best.pt o esperá a que el entrenamiento guarde el primero.")
             self.weights_msg.show()
-        for p in list_orthos(self.cfg):
-            self.ortho_combo.addItem(os.path.basename(p), p)
         self.on_selection_changed()
 
     def _set_result_enabled(self, on):
@@ -677,7 +709,8 @@ class MainWindow(QMainWindow):
 
     def load_perimeter(self):
         current = self.lots
-        start = os.path.dirname(current["path"]) if current else os.path.join(self.cfg["root"], "data")
+        start = os.path.dirname(current["path"]) if current and not current["manual"] else os.path.join(self.cfg["root"],
+                                                                                                         "data")
         path, _ = QFileDialog.getOpenFileName(self, "Cargar perímetro del lote", start, PERIMETER_FILTER)
         if not path:
             return
@@ -687,7 +720,28 @@ class MainWindow(QMainWindow):
         except Exception as e:  # archivo sin polígonos, sin CRS, formato no soportado
             QMessageBox.warning(self, "Perímetro del lote", f"No pude leer el perímetro:\n{e}")
             return
-        self.perim, self.lots, self.lot_auto = None, {"path": path, "gdf": lots}, None
+        self._set_lots(path, lots)
+
+    def start_drawing(self):
+        """Activa la herramienta de polígono de la barra del mapa, que trae Terminar, Cancelar y Borrar último punto."""
+        self.view.page().runJavaScript("document.querySelector('.leaflet-draw-draw-polygon')?.click();")
+
+    def on_drawn(self, geometry):
+        """Polígono terminado en el mapa: pasa a ser la capa de lotes y se aplica con Recortar, como un perímetro."""
+        if not self.base_ortho() or not self.lots_combo.isEnabled():  # hay un recorte o una detección en curso
+            self.perim_lbl.setText("Esperá a que termine el proceso en curso y volvé a dibujar el recorte.")
+            self.render_map()
+            return
+        try:
+            path, lots = drawn_lot(json.loads(geometry))
+        except ValueError as e:
+            QMessageBox.warning(self, "Recorte manual", str(e))
+            self.render_map()
+            return
+        self._set_lots(path, lots, manual=True)
+
+    def _set_lots(self, path, lots, manual=False):
+        self.perim, self.lots, self.lot_auto = None, {"path": path, "gdf": lots, "manual": manual}, None
         self.lot_auto_job += 1
         self.perim_clear.setEnabled(True)
         self.lots_combo.blockSignals(True)
@@ -713,10 +767,11 @@ class MainWindow(QMainWindow):
         self.render_map()
 
     def _lots_status(self, detail=""):
-        lots, name = self.lots["gdf"], os.path.basename(self.lots["path"])
+        manual = self.lots["manual"]
+        lots, name = self.lots["gdf"], DRAWN_LABEL if manual else os.path.basename(self.lots["path"])
         head = f"{name} · {lots['ha'].iloc[0]:,.1f} ha" if len(lots) == 1 else f"{name}: {len(lots)} lotes"
         if self.perim:
-            detail = f"Recortado a {self.perim['gdf']['nombre'].iloc[0]}."
+            detail = "Aplicado." if manual else f"Recortado a {self.perim['gdf']['nombre'].iloc[0]}."
         return f"{head}. {detail}".strip()
 
     def _set_lot_index(self, index):
@@ -757,6 +812,8 @@ class MainWindow(QMainWindow):
 
     def _use_lot(self, path, lots, i):
         gdf = lot_perimeter(path, lots, i)
+        if self.lots["manual"]:  # el nombre también titula la exportación; el id queda solo en "recorte"
+            gdf["nombre"] = DRAWN_LABEL
         self.perim = {"path": path, "gdf": gdf, "recorte": gdf["recorte"].iloc[0], "i": i}
 
     def selected_lot(self):
@@ -772,6 +829,7 @@ class MainWindow(QMainWindow):
     def _update_clip_btn(self):
         """Recortar se habilita solo si lo elegido difiere de lo que ya está aplicado."""
         selected, applied = self.selected_lot(), self.perim["i"] if self.perim else -1
+        self.draw_btn.setEnabled(bool(self.base_ortho()) and self.lots_combo.isEnabled())
         self.clip_btn.setText("Volver al ortomosaico completo" if selected < 0 and self.perim else "Recortar")
         self.clip_btn.setEnabled(bool(self.lots and self.base_ortho()) and self.lots_combo.isEnabled()
                                  and selected != applied)
@@ -1025,13 +1083,13 @@ class MainWindow(QMainWindow):
 
     def show_metrics(self):
         polys, n = self.polys, len(self.polys)
-        # con maleza: las zonas de la prescripción (con buffers) si ya se generó; si no, los polígonos detectados
+        # con maleza: las zonas de la prescripción (con buffer) si ya se generó; si no, los polígonos detectados
         if self.rx is not None:
             weed_ha = float(self.rx.loc[self.rx["zona"] == "maleza", "ha"].sum())
             origen = "zonas de la prescripción"
         else:
             weed_ha = polys["area_m2"].sum() / 1e4 if n else 0.0
-            origen = "polígonos detectados, sin buffers"
+            origen = "polígonos detectados, sin buffer"
         lot_ha = self.lot_m2 / 1e4
         self.cards["total"].set(f"{lot_ha:,.2f} ha")
         self.cards["weed"].set(f"{weed_ha:,.2f} ha")
@@ -1044,6 +1102,50 @@ class MainWindow(QMainWindow):
                             f"detecciones con confianza ≥ {self.applied_conf:.2f} (de {len(self.det['raw'])} crudas)")
 
     # ---------- 4. prescripción ----------
+
+    # ---------- dirección de la pasada (orienta la grilla) ----------
+
+    def _grid_toggled(self, on):
+        """Al prender la grilla se muestra la flecha y, si todavía no hay, se empieza a marcar en el mapa."""
+        if on and not self.pass_line:
+            self.start_pass()
+        else:
+            self.pass_picking = False
+            self.render_map()
+
+    def start_pass(self):
+        if not self.map_name:
+            self.heading_lbl.setText("Abrí un ortomosaico para marcar la dirección en el mapa.")
+            return
+        self.pass_picking = True  # si el mapa se redibuja mientras se marca, arranca marcando de nuevo
+        self.heading_lbl.setText("Marcá en el mapa el punto A y después el B, hacia donde avanza la máquina. "
+                                 "Esc cancela.")
+        self.view.page().runJavaScript("window.malezaPickPass && window.malezaPickPass();")
+
+    def on_pass_drawn(self, data):
+        self.pass_picking = False
+        points = json.loads(data)
+        if points is None:  # Esc
+            self._update_heading_label()
+            return
+        a, b = points
+        if pass_heading(a, b, self.polys.crs if self.polys is not None else None)[1] < 1:
+            self.heading_lbl.setText("A y B están casi en el mismo lugar: marcá la flecha de nuevo.")
+            self.start_pass()
+            return
+        self.pass_line = (tuple(a), tuple(b))
+        self._update_heading_label()
+        self._rx_changed()
+        self.render_map()
+
+    def _update_heading_label(self):
+        if not self.pass_line:
+            self.heading_lbl.setText("Sin dirección marcada: la grilla va alineada al norte.")
+            return
+        crs = self.polys.crs if self.polys is not None else None
+        heading, length = pass_heading(*self.pass_line, crs)
+        self.heading_lbl.setText(f"Pasada: {heading:.0f}° desde el norte (A → B, {length:,.0f} m). "
+                                 "La grilla sigue esta dirección.")
 
     def _rx_changed(self, *_):
         if self.rx is not None:
@@ -1097,11 +1199,12 @@ class MainWindow(QMainWindow):
         if self.polys is None:
             return
         det, polys = self.det, self.polys
-        args = dict(buf_pos=self.s_buf_pos.value(), buf_neg=self.s_buf_neg.value(),
+        args = dict(buffer_m=self.s_buffer.value(),
                     rx_weed=self.rx_spins["maleza"].value(), rx_bg=self.rx_spins["fondo"].value(),
                     background=self.c_bg.isChecked(), unit=self.rx_unit.currentText())
         key, min_patch = self.rx_monitor.currentData(), self._min_patch()
         grid_m = self.s_grid.value() if self.c_grid.isChecked() else 0.0
+        heading = pass_heading(*self.pass_line, polys.crs)[0] if self.pass_line else 0.0
         self.rx_btn.setEnabled(False)
         self.rx_export_btn.setEnabled(False)
         self.rx_status.setText("Generando prescripción…")
@@ -1115,7 +1218,8 @@ class MainWindow(QMainWindow):
                 cached = self.rx_base
                 if cached is None or cached[0] is not polys or cached[1] != args:
                     cached = self.rx_base = (polys, args, build_prescription(polys, base, **args))
-            rx, boundary = adapt_to_monitor(cached[2], base, key, args["unit"], min_patch, grid_m)
+            rx, boundary = adapt_to_monitor(cached[2], base, key, args["unit"], min_patch, grid_m,
+                                             heading)
             return polys, boundary, rx
 
         def done(res):
@@ -1197,6 +1301,12 @@ class MainWindow(QMainWindow):
         if path not in self.previews:
             return
         url, bounds = self.previews[path]
+        if self.pass_line:  # flecha de otro campo: no sirve para este orto
+            (lat, lon), (w, s, e, n) = self.pass_line[0], bounds
+            if not (s <= lat <= n and w <= lon <= e):
+                self.pass_line = None
+                self._update_heading_label()
+                self._rx_changed()
 
         def draw(view_json):
             try:
@@ -1207,7 +1317,9 @@ class MainWindow(QMainWindow):
             if self.lots:  # toda la capa, con su nombre y resaltado el lote elegido (recortado o no)
                 lots = self.lots["gdf"].assign(elegido=[i == self.selected_lot() for i in range(len(self.lots["gdf"]))])
             m = build_map(url, bounds, boxes=self.final, polys=self.polys, view=view,
-                          boxes_visible=self.c_boxes.isChecked(), tiles=self.tiles.register(path), rx=self.rx, lots=lots)
+                          boxes_visible=self.c_boxes.isChecked(), tiles=self.tiles.register(path), rx=self.rx, lots=lots,
+                          pass_line=self.pass_line if self.c_grid.isChecked() else None,
+                          pick_pass=self.pass_picking and self.c_grid.isChecked())
             self.map_name = m.get_name()
             self.map_n += 1
             # se alterna el nombre del archivo para que el visor lo cargue de nuevo

@@ -46,8 +46,10 @@ Ventana Qt: panel izquierdo con pestañas Detección / Entrenamiento y mapa foli
 QWebEngineView a la derecha. Los cálculos largos (vista previa, detección, polígonos) corren en hilos
 (`Task`); los sliders recalculan con un debounce de 400 ms y el mapa se redibuja conservando el encuadre.
 
-1. **Ortomosaico:** desplegable con `data/orthos` + `data/uploads`, o **Abrir…** desde cualquier carpeta.
-   Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
+1. **Ortomosaico:** la app arranca vacía (2026-11-09: ya no lista `data/orthos`); se abre con **Abrir…** desde
+   cualquier carpeta. Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
+   El recorte se hace con un perímetro cargado o **dibujado en el mapa** (polígono o rectángulo, Leaflet.draw): el mapa
+   avisa por la consola de JS (`mapa.DRAWN_PREFIX`, `MapPage`) y `lote.drawn_lot` lo convierte en una capa de un lote.
 2. **Detección:** sobre el .tif con ventana deslizante (1024 px, 200 de solape), con
    conf = `review_conf_min` (0.1). Las cajas duplicadas entre tiles se eliminan por solape:
    IoU, o IoS para cajas truncadas en el borde del tile.
@@ -141,6 +143,14 @@ manchones gigantes). Tabla en `outputs/<orto>/calibracion.csv`; detecciones crud
 - `src/maleza/prescripcion.py`: zonas de prescripción (`build_prescription`), perfiles por monitor (`PROFILES`,
   desplegable en la app), adaptación de las zonas al generar (`adapt_to_monitor`) y export (`export_for_monitor`:
   `<lote>_<monitor>/` con la estructura del pendrive + `.zip`).
+  - Buffer de la maleza (2026-11-09): un solo valor d (`buffer_m`): +2d, disolver, -d. Se probaron en la app cierre +
+    apertura, DBSCAN + envolvente cóncava y grilla orientada a la pasada; el usuario los descartó porque no le sirvieron.
+  - Grilla cuadrada opcional (`_to_grid`, al lado del buffer en la app). Desde el 2026-11-10 se orienta según la
+    dirección de la pasada: flecha A → B marcada en el mapa (`mapa.PASS_PREFIX`, `window.malezaPickPass`), que se
+    activa al prender la grilla; `pass_heading` da el rumbo en el CRS de los polígonos. La flecha no se guarda en
+    config: se pierde al cerrar la app o al abrir un orto de otro campo. Esto sí lo pidió el usuario: es la grilla de
+    bloques, no la variante de buffer que se descartó. Antes hubo un slider de grados y un botón "lado largo del lote";
+    el usuario prefirió la flecha.
   - Shapefile en WGS84 (.prj de ESRI), una fila por polígono, con `RATE` (N 10.2) como único campo. El fondo va
     solo si se marca la casilla. Excepción: Pro 700 / IntelliView III-IV (`as_boundary`) copia el archivo de Avansys
     que funciona cargado como límite: solo maleza, un registro multiparte con huecos, `rx` N 5.4 = 0.

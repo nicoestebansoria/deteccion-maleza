@@ -133,6 +133,16 @@ este doc como fuente, pero **ningún perfil se probó todavía en un monitor rea
 Opción agregada a pedido del usuario el 2026-11-06: **grilla cuadrada** de la zona de maleza (por defecto
 apagada; 5 m como en los casos publicados de Avansys). Sin probar en máquina.
 
+Cambio a pedido del usuario el 2026-11-10: la grilla cuadrada se **orienta según la dirección de la pasada**, que el
+usuario marca en el mapa con una flecha de A a B (se activa al prender la grilla). Sin flecha, la grilla va al norte.
+Las columnas quedan paralelas a la pasada, como la grilla "girada según el lote" de los archivos de Avansys. Solo cambia la
+geometría de la zona de maleza: la grilla de ISOXML y del TIFF de DJI (`celda_m`) sigue alineada al norte, así que
+los bloques girados se rasterizan a 1 m en esos formatos. Sin probar en máquina.
+
+Cambio a pedido del usuario el 2026-11-09: **un solo valor de buffer** d en la zona de maleza: cada polígono se agranda
+2 x d, se disuelve y se reduce d. Solo cambia la geometría, antes de adaptarla al monitor: no cambia formatos, carpetas
+ni atributos. Sin probar en máquina.
+
 Criterios propios, no documentados por los fabricantes: Envizio Pro, Abelardo Cuffia y Microelec exportan
 a la raíz porque su carpeta está **sin verificar**. AG Fusion Pro usa el máximo de AG Fusion (100), **sin
 verificar**. TeeJet exporta TASKDATA para importar en Fieldware Link.

@@ -2,11 +2,15 @@
 import glob
 import html
 import io
+import math
 import os
 
 import folium
 import numpy as np
 import rasterio
+from branca.element import MacroElement
+from folium.plugins import Draw
+from jinja2 import Template
 from PIL import Image
 from rasterio.enums import Resampling
 from rasterio.vrt import WarpedVRT
@@ -15,6 +19,87 @@ from rasterio.warp import transform_bounds
 PREVIEW_MAX_PX = 2048
 LOT_LABEL_STYLE = ("transform:translate(-50%,-50%);width:max-content;background:rgba(0,0,0,.6);color:#fff;"
                    "padding:1px 6px;border-radius:3px;font:12px sans-serif")
+DRAWN_PREFIX = "RECORTE_DIBUJADO:"  # así avisa el mapa a la app, por la consola de JS, del polígono dibujado
+PASS_PREFIX = "PASADA_MARCADA:"  # ídem para la flecha de la pasada: [[latA, lonA], [latB, lonB]], o null si se cancela
+PASS_COLOR = "#ffeb3b"
+HINT_STYLE = ("position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:1000;background:rgba(0,0,0,.75);"
+              "color:#fff;padding:4px 10px;border-radius:4px;font:13px sans-serif;pointer-events:none")
+
+
+def _arrow_head(angle_deg):
+    """Punta de flecha (SVG) girada angle_deg en sentido horario, con la punta en el centro del ícono."""
+    return (f'<svg width="22" height="22" viewBox="-11 -11 22 22" style="transform:translate(-11px,-11px) rotate({angle_deg:.1f}deg);'
+            f'overflow:visible"><path d="M0,0 L-8,14 L8,14 Z" fill="{PASS_COLOR}" stroke="#000" stroke-width="1"/></svg>')
+
+
+def _point_label(text):
+    return (f'<div style="transform:translate(-50%,-150%);font:bold 12px sans-serif;color:#000;background:{PASS_COLOR};'
+            f'padding:0 4px;border-radius:3px;width:max-content">{text}</div>')
+
+
+class _DrawBridge(MacroElement):
+    """Herramientas de dibujo en castellano y envío del polígono terminado a la app. Va antes del control Draw, que lee
+    los textos al crearse."""
+    _template = Template("""{% macro script(this, kwargs) %}
+        (function () {
+            var d = L.drawLocal.draw;
+            d.toolbar.buttons.polygon = "Dibujar polígono de recorte";
+            d.toolbar.buttons.rectangle = "Dibujar rectángulo de recorte";
+            d.toolbar.actions = {title: "Cancelar el dibujo", text: "Cancelar"};
+            d.toolbar.finish = {title: "Terminar el dibujo", text: "Terminar"};
+            d.toolbar.undo = {title: "Borrar el último punto", text: "Borrar último punto"};
+            d.handlers.polygon.tooltip = {start: "Hacé click para empezar el recorte",
+                cont: "Hacé click para seguir marcando el borde", end: "Hacé click en el primer punto para cerrar"};
+            d.handlers.polyline.error = "<strong>Error:</strong> los bordes no se pueden cruzar";
+            d.handlers.rectangle.tooltip = {start: "Hacé click y arrastrá para marcar el recorte"};
+            d.handlers.simpleshape.tooltip = {end: "Soltá el mouse para terminar"};
+            {{ this._parent.get_name() }}.on("draw:created", function (e) {
+                console.log("{{ this.prefix }}" + JSON.stringify(e.layer.toGeoJSON().geometry));
+            });
+
+            // flecha de la pasada: click en A, click en B (hacia donde avanza la máquina). Esc cancela.
+            var map = {{ this._parent.get_name() }};
+            window.malezaCancelPass = function () { if (window._passPick) window._passPick(); };
+            window.malezaPickPass = function () {
+                window.malezaCancelPass();
+                var a = null, line = null, layer = L.layerGroup().addTo(map), box = map.getContainer();
+                var tip = L.DomUtil.create("div", "", box);
+                tip.style.cssText = "{{ this.hint_style }}";
+                tip.innerHTML = "Dirección de la pasada: hacé click en el punto <b>A</b> (Esc cancela)";
+                box.style.cursor = "crosshair";
+                function stop() {
+                    map.off("click", click); map.off("mousemove", move);
+                    document.removeEventListener("keydown", key);
+                    tip.remove(); layer.remove(); box.style.cursor = ""; window._passPick = null;
+                }
+                function click(e) {
+                    if (!a) {
+                        a = e.latlng;
+                        L.circleMarker(a, {radius: 5, color: "#000", weight: 1, fillColor: "{{ this.color }}",
+                                           fillOpacity: 1}).addTo(layer);
+                        line = L.polyline([a, a], {color: "{{ this.color }}", weight: 3, dashArray: "6 6"}).addTo(layer);
+                        tip.innerHTML = "Ahora hacé click en el punto <b>B</b>, hacia donde avanza la máquina";
+                        return;
+                    }
+                    var b = e.latlng;
+                    stop();
+                    console.log("{{ this.pass_prefix }}" + JSON.stringify([[a.lat, a.lng], [b.lat, b.lng]]));
+                }
+                function move(e) { if (line) line.setLatLngs([a, e.latlng]); }
+                function key(e) { if (e.key === "Escape") { stop(); console.log("{{ this.pass_prefix }}null"); } }
+                map.on("click", click); map.on("mousemove", move);
+                document.addEventListener("keydown", key);
+                window._passPick = stop;
+            };
+            {% if this.pick %}window.malezaPickPass();{% endif %}
+        })();
+    {% endmacro %}""")
+
+    def __init__(self, pick=False):
+        super().__init__()
+        self._name = "DrawBridge"
+        self.prefix, self.pass_prefix, self.color, self.hint_style = DRAWN_PREFIX, PASS_PREFIX, PASS_COLOR, HINT_STYLE
+        self.pick = pick  # abrir el mapa ya marcando la dirección de la pasada
 
 
 def ortho_preview(path):
@@ -48,14 +133,6 @@ def ortho_info(path):
                 "crs": str(src.crs), "res": src.res, "geografico": bool(src.crs and src.crs.is_geographic)}
 
 
-def list_orthos(cfg):
-    found = []
-    for d in ("orthos", "uploads"):
-        for ext in ("tif", "tiff"):
-            found += glob.glob(os.path.join(cfg["root"], "data", d, f"*.{ext}"))
-    return sorted(found)
-
-
 def available_weights(cfg):
     runs = cfg["paths"]["runs_dir"]
     found = sorted(glob.glob(os.path.join(runs, "**", "weights", "best.pt"), recursive=True))
@@ -67,12 +144,14 @@ def available_weights(cfg):
 
 
 def build_map(preview_url, bounds, boxes=None, polys=None, view=None, boxes_visible=False, tiles=None,
-              tiles_min_zoom=18, rx=None, lots=None):
+              tiles_min_zoom=18, rx=None, lots=None, pass_line=None, pick_pass=False):
     """preview_url: URL (o data URI) de la imagen de ortho_preview; bounds: (w, s, e, n) en WGS84.
     view: (lat, lon, zoom) para conservar el encuadre al redibujar; sin view se encuadra el orto.
     tiles: (url XYZ, zoom nativo) de tiles.TileServer: desde tiles_min_zoom el orto se ve a resolución completa.
     rx: GeoDataFrame de prescripción.build_prescription (zonas maleza / fondo).
-    lots: GeoDataFrame de lotes para elegir (columnas nombre, elegido): contorno con su nombre, celeste si está elegido."""
+    lots: GeoDataFrame de lotes para elegir (columnas nombre, elegido): contorno con su nombre, celeste si está elegido.
+    pass_line: ((latA, lonA), (latB, lonB)) dirección de la pasada, se dibuja como flecha de A a B.
+    pick_pass: el mapa arranca con la herramienta de marcar la pasada activa."""
     w, s, e, n = bounds
     center, zoom = ([view[0], view[1]], view[2]) if view else ([(s + n) / 2, (w + e) / 2], 17)
     m = folium.Map(location=center, zoom_start=zoom, max_zoom=24, tiles=None)
@@ -128,7 +207,23 @@ def build_map(preview_url, bounds, boxes=None, polys=None, view=None, boxes_visi
                                       "weight": 1.2, "fillOpacity": 0},
             tooltip=folium.GeoJsonTooltip(["confidence", "source"], aliases=["Confianza", "Origen"], localize=True),
         ).add_to(m)
+    if pass_line:
+        (lat_a, lon_a), (lat_b, lon_b) = pass_line
+        group = folium.FeatureGroup(name="Dirección de la pasada").add_to(m)
+        folium.PolyLine(pass_line, color=PASS_COLOR, weight=3, interactive=False).add_to(group)
+        # ángulo en pantalla (Web Mercator conserva los ángulos): x = lon, y = Mercator de la latitud
+        merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+        angle = math.degrees(math.atan2(math.radians(lon_b - lon_a), merc(lat_b) - merc(lat_a)))
+        folium.Marker(pass_line[1], interactive=False,
+                      icon=folium.DivIcon(icon_size=(0, 0), html=_arrow_head(angle))).add_to(group)
+        for text, at in (("A", pass_line[0]), ("B", pass_line[1])):
+            folium.Marker(at, interactive=False, icon=folium.DivIcon(icon_size=(0, 0), html=_point_label(text))).add_to(group)
     folium.LayerControl().add_to(m)
+    _DrawBridge(pick_pass).add_to(m)
+    Draw(show_geometry_on_click=False, edit_options={"edit": False, "remove": False},
+         draw_options={"polygon": {"allowIntersection": False, "showArea": False, "shapeOptions": {"color": "#00e5ff"}},
+                       "rectangle": {"showArea": False, "shapeOptions": {"color": "#00e5ff"}},
+                       "polyline": False, "circle": False, "marker": False, "circlemarker": False}).add_to(m)
     if not view:
         m.fit_bounds([[s, w], [n, e]])
     return m

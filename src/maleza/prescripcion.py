@@ -1,6 +1,6 @@
 """Mapa de prescripción a partir de los polígonos de maleza y export por monitor de pulverizadora o dron (sin UI).
 
-Zonas: "maleza" (polígonos con buffer +pos, disueltos y buffer -neg) y, opcional, "fondo" (el resto del lote).
+Zonas: "maleza" (polígonos con buffer de 2 x d, disueltos y reducidos d) y, opcional, "fondo" (el resto del lote).
 La geometría base es una sola; cada monitor (PROFILES) define formato, carpeta del pendrive, máximo de polígonos,
 si admite huecos y si se carga como límite. El fondo va solo si se pide. Referencia y fuentes: docs/prescripciones_monitores.md.
 Ningún perfil se probó todavía en un monitor real.
@@ -20,6 +20,7 @@ from rasterio.features import rasterize, shapes
 from rasterio.transform import from_origin
 from shapely import make_valid, set_precision
 from shapely.geometry import box, shape
+from shapely.affinity import rotate
 from shapely.ops import unary_union
 
 # unidad -> (DDI ISOBUS de dosis por área, factor de la unidad a la del DDI)
@@ -39,15 +40,16 @@ def _polygonal(g):
     return unary_union([p for p in getattr(g, "geoms", []) if p.geom_type in ("Polygon", "MultiPolygon")])
 
 
-def build_prescription(polys, boundary, buf_pos, buf_neg, rx_weed, rx_bg, background, unit="L/ha"):
+def build_prescription(polys, boundary, buffer_m, rx_weed, rx_bg, background, unit="L/ha"):
     """GeoDataFrame con una fila por zona (multipolígono) en el CRS de los polígonos.
 
-    boundary: polígono del lote (perímetro cargado o área con datos del orto); recorta todo y define el fondo."""
+    boundary: polígono del lote (perímetro cargado o área con datos del orto); recorta todo y define el fondo.
+    buffer_m: cada polígono se agranda 2 x buffer_m, se disuelve y se reduce buffer_m."""
     crs = polys.crs
     geoms = list(polys.geometry)
-    weed = unary_union([g.buffer(buf_pos) for g in geoms] if buf_pos > 0 else geoms) if geoms else None
-    if weed is not None and buf_neg > 0:
-        weed = weed.buffer(-buf_neg)
+    weed = None
+    if geoms:
+        weed = unary_union([g.buffer(2 * buffer_m) for g in geoms]).buffer(-buffer_m) if buffer_m > 0 else unary_union(geoms)
     if weed is not None:
         weed = _polygonal(weed.intersection(boundary))
     rows = []
@@ -162,13 +164,27 @@ def _grow_small_patches(weed, min_m2):
                         for p in _parts(weed)])
 
 
-def _to_grid(weed, boundary, cell_m):
-    """Maleza en bloques cuadrados de cell_m, alineados al norte y al CRS: toda celda que toca maleza se aplica entera."""
-    minx, miny, maxx, maxy = boundary.bounds
+def pass_heading(a, b, crs=None):
+    """Rumbo de la pasada de A a B (grados desde el norte del CRS métrico, horario, 0-360) y largo en metros.
+    a, b: (lat, lon) en WGS84, marcados en el mapa. crs: el de los polígonos; sin crs, la zona UTM del punto A."""
+    pts = gpd.GeoSeries(gpd.points_from_xy([a[1], b[1]], [a[0], b[0]]), crs="EPSG:4326")
+    pts = pts.to_crs(crs or pts.estimate_utm_crs())
+    dx, dy = pts.iloc[1].x - pts.iloc[0].x, pts.iloc[1].y - pts.iloc[0].y
+    return math.degrees(math.atan2(dx, dy)) % 360, math.hypot(dx, dy)
+
+
+def _to_grid(weed, boundary, cell_m, heading_deg=0.0):
+    """Maleza en bloques cuadrados de cell_m: toda celda que toca maleza se aplica entera. Las columnas de la grilla
+    siguen el rumbo de la pasada (heading_deg, grados desde el norte del CRS en sentido horario; 0 = norte-sur)."""
+    origin = boundary.centroid
+    # se gira todo para que la pasada quede vertical, se arma la grilla alineada a los ejes y se vuelve a girar
+    weed_r, bound_r = (rotate(g, heading_deg, origin=origin) for g in (weed, boundary))
+    minx, miny, maxx, maxy = bound_r.bounds
     transform = from_origin(minx, maxy, cell_m, cell_m)
-    size = (math.ceil((maxy - miny) / cell_m), math.ceil((maxx - minx) / cell_m))
-    cells = rasterize(_parts(weed), out_shape=size, transform=transform, all_touched=True, dtype="uint8")
-    return unary_union([make_valid(shape(g)) for g, _ in shapes(cells, mask=cells > 0, transform=transform)])
+    size = (max(1, math.ceil((maxy - miny) / cell_m)), max(1, math.ceil((maxx - minx) / cell_m)))
+    cells = rasterize(_parts(weed_r), out_shape=size, transform=transform, all_touched=True, dtype="uint8")
+    grid = unary_union([make_valid(shape(g)) for g, _ in shapes(cells, mask=cells > 0, transform=transform)])
+    return rotate(grid, -heading_deg, origin=origin) if heading_deg % 360 else grid
 
 
 def _split_holes(poly):
@@ -184,9 +200,10 @@ def _split_holes(poly):
     return out
 
 
-def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0):
+def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0, grid_heading=0.0):
     """Zonas y límite como los necesita el monitor. Devuelve (rx, boundary) en el mismo CRS métrico.
-    grid_m > 0: la maleza se pasa a bloques cuadrados de ese lado, después de agrandar los manchones chicos.
+    grid_m > 0: la maleza se pasa a bloques cuadrados de ese lado, después de agrandar los manchones chicos, con la
+    grilla orientada según grid_heading (rumbo de la pasada en grados desde el norte, horario).
 
     Shapefile: simplificado y una fila por polígono simple; maleza sin anillos si el perfil lo pide. El fondo va solo si
     se pidió y se recalcula como lote - maleza, así las zonas no se pisan ni dejan rendijas después de agrandar y
@@ -201,7 +218,7 @@ def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0):
         if min_patch > 0:
             weed = _grow_small_patches(weed, min_patch)
         if grid_m > 0:
-            weed = _to_grid(weed, boundary, grid_m)
+            weed = _to_grid(weed, boundary, grid_m, grid_heading)
         if is_shp:
             weed = make_valid(weed.simplify(SIMPLIFY_M))
         weed = _polygonal(weed.intersection(boundary))

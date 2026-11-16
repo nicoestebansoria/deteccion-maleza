@@ -75,8 +75,7 @@ predict:
   dedup_ios: 0.6
 
 prescripcion:
-  buffer_pos_m: 2.0   # buffer positivo de los polígonos de maleza antes de disolver
-  buffer_neg_m: 1.0   # buffer negativo después de disolver (igual al positivo = solo cierra huecos)
+  buffer_m: 1.0       # los polígonos se agrandan el doble de este valor, se disuelven y se reducen este valor
   rx_maleza: 100.0    # dosis de las zonas con maleza
   rx_fondo: 0.0       # dosis del resto del lote (si se agrega el fondo)
   unidad: L/ha        # L/ha o kg/ha
