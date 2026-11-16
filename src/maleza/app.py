@@ -46,6 +46,7 @@ QLabel#cardVal {font-size: 16pt;}
 QLabel#warn {color: #b26a00;}
 QLabel#error {color: #c62828;}
 QLabel#hint {color: #8a8a8a;}
+QFrame#section {margin: 3px 0;}
 """
 
 
@@ -143,6 +144,51 @@ def label(text, kind=None):
     if kind:
         w.setObjectName(kind)
     return w
+
+
+def section(title, color=None, header=None):
+    """Caja para agrupar ajustes relacionados, con una franja de color a la izquierda que relaciona el grupo con
+    lo que pinta en el mapa (rojo = detectado por el modelo, naranja = sin detección).
+
+    header, si se pasa, reemplaza el QLabel del título (por ejemplo un QCheckBox que además activa/desactiva el
+    grupo). Devuelve (frame, layout) para seguir agregando widgets."""
+    frame = QFrame()
+    frame.setObjectName("section")
+    frame.setAttribute(Qt.WA_StyledBackground, True)  # si no, QFrame no pinta el borde del stylesheet
+    if color:
+        frame.setStyleSheet(f"QFrame#section {{border: none; border-left: 3px solid {color};}}")
+    lay = QVBoxLayout(frame)
+    lay.setContentsMargins(8, 2, 0, 2)
+    lay.addWidget(header or label(f"<b>{title}</b>"))
+    return frame, lay
+
+
+class Collapsible(QWidget):
+    """Sección plegable (colapsada por defecto) para ajustes que casi no se tocan."""
+
+    def __init__(self, title):
+        super().__init__()
+        self._title = title
+        self.toggle = QPushButton(f"▸ {title}")
+        self.toggle.setCheckable(True)
+        self.toggle.setFlat(True)
+        self.toggle.setStyleSheet("text-align: left;")
+        self.content = QWidget()
+        self.content.setVisible(False)
+        self.content_lay = QVBoxLayout(self.content)
+        self.content_lay.setContentsMargins(14, 0, 0, 0)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.addWidget(self.toggle)
+        lay.addWidget(self.content)
+        self.toggle.toggled.connect(self._on_toggled)
+
+    def _on_toggled(self, on):
+        self.content.setVisible(on)
+        self.toggle.setText(f"{'▾' if on else '▸'} {self._title}")
+
+    def addWidget(self, w):
+        self.content_lay.addWidget(w)
 
 
 class TrainingTab(QWidget):
@@ -395,39 +441,51 @@ class MainWindow(QMainWindow):
         pc = self.cfg["polygonize"]
         self.settings_box = box = QGroupBox("3. Ajustes")
         bl = QVBoxLayout(box)
+        self.s_area = FloatSlider("Área mínima de mancha (m²)", 0.02, 1.0, 0.02, pc.get("green_min_area_m2", 0.1),
+                                  "Piso general: manchas más chicas se ignoran, tengan o no detección.")
+        bl.addWidget(self.s_area)
+
         self.s_conf = FloatSlider("Confianza mínima del modelo", 0.05, 0.95, 0.05, self.cfg["predict"]["conf"],
                                   "Filtra las detecciones en vivo sin volver a detectar.")
-        self.s_exg = FloatSlider("Umbral de verde (ExG)", 0.0, 0.2, 0.01, pc["exg_threshold"],
-                                 "Más bajo = toma verdes más pálidos (y más rastrojo). Más alto = solo verde intenso.")
-        self.c_orphans = QCheckBox("Agregar manchas verdes sin detección")
+        self.s_peak = FloatSlider("Verde mínimo (pico 2G−R−B)", 0, 100, 1, pc.get("green_min_peak", 25),
+                                  "Descarta manchas tocadas por el modelo cuyo píxel más verde no llega a este valor. "
+                                  "Puede ser bajo: el modelo ya confirma que hay una planta.")
+        self.c_keep = QCheckBox("Conservar detecciones sin verde")
+        self.c_keep.setToolTip("Detecciones sin ninguna mancha verde válida. En barbecho suelen ser falsos "
+                               "positivos; activado, se poligonizan con GrabCut.")
+        sec, slay = section("Marcadas por el modelo (rojo en el mapa)", "#ff2d2d")
+        for w in (self.s_conf, self.s_peak, self.c_keep):
+            slay.addWidget(w)
+        bl.addWidget(sec)
+
+        self.c_orphans = QCheckBox("Sin detección (naranja en el mapa)")
         self.c_orphans.setChecked(True)
+        self.c_orphans.setStyleSheet("font-weight: bold;")
         self.c_orphans.setToolTip("Manchas que el modelo no marcó: salen en naranja con origen 'exg' y confianza 0. "
-                                  "Incluye cualquier verde (también bordes del lote).")
-        self.s_orphan_area = FloatSlider("Área mínima de manchas sin detección (m²)", 0.05, 5.0, 0.05,
-                                         pc["green_orphan_min_m2"],
+                                  "Incluye cualquier verde (también bordes del lote). Desmarcado, no se agregan y "
+                                  "los dos ajustes de abajo no hacen nada.")
+        self.s_orphan_area = FloatSlider("Área mínima (m²)", 0.05, 5.0, 0.05, pc["green_orphan_min_m2"],
                                          "Más bajo = suma plantas chicas sueltas (y más ruido).")
-        self.s_orphan_peak = FloatSlider("Verde mínimo de manchas sin detección (pico 2G−R−B)", 0, 100, 1,
+        self.s_orphan_peak = FloatSlider("Verde mínimo (pico 2G−R−B)", 0, 100, 1,
                                          pc.get("green_orphan_min_peak", 40),
                                          "Sin el modelo que las confirme, las manchas de verde tenue suelen ser rastrojo. "
                                          "Más alto = menos manchas naranjas falsas (y se pierden plantas pálidas).")
-        self.s_peak = FloatSlider("Verde mínimo de manchas del modelo (pico 2G−R−B)", 0, 100, 1,
-                                  pc.get("green_min_peak", 25),
-                                  "Descarta manchas tocadas por el modelo cuyo píxel más verde no llega a este valor. "
-                                  "Puede ser bajo: el modelo ya confirma que hay una planta.")
-        self.s_area = FloatSlider("Área mínima de mancha (m²)", 0.02, 1.0, 0.02, pc.get("green_min_area_m2", 0.1),
-                                  "Manchas más chicas se ignoran, tengan o no detección.")
+        sec, slay = section("", "#ff8c00", header=self.c_orphans)
+        for w in (self.s_orphan_area, self.s_orphan_peak):
+            slay.addWidget(w)
+        bl.addWidget(sec)
+
+        self.s_exg = FloatSlider("Umbral de verde (ExG)", 0.0, 0.2, 0.01, pc["exg_threshold"],
+                                 "Más bajo = toma verdes más pálidos (y más rastrojo). Más alto = solo verde intenso.")
         self.s_border = FloatSlider("Excluir franja del borde del ortomosaico (m)", 0.0, 20.0, 0.5,
                                     pc.get("border_exclude_m", 0.0),
                                     "Recorta los polígonos a esta distancia del borde del orto: alambrado, banquina y "
                                     "cultivo vecino son verde real pero no maleza del lote. 0 = sin recorte.")
-        self.c_keep = QCheckBox("Conservar detecciones del modelo sin verde")
-        self.c_keep.setToolTip("Detecciones sin ninguna mancha verde válida. En barbecho suelen ser falsos "
-                               "positivos; activado, se poligonizan con GrabCut.")
-        for w in (self.s_conf, self.s_exg, self.c_orphans, self.s_orphan_area, self.s_orphan_peak):
-            bl.addWidget(w)
-        bl.addWidget(label("<b>Limpieza de falsos positivos</b>"))
-        for w in (self.s_border, self.s_peak, self.s_area, self.c_keep):
-            bl.addWidget(w)
+        adv = Collapsible("Avanzado")
+        adv.addWidget(self.s_exg)
+        adv.addWidget(self.s_border)
+        bl.addWidget(adv)
+
         # los sliders no recalculan solos: se ajustan todos y se aplica con el botón
         self.apply_btn = QPushButton("Aplicar ajustes")
         self.apply_btn.setMinimumHeight(34)

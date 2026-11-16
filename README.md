@@ -63,12 +63,15 @@ El mapa usa Leaflet y el satélite de Esri, así que necesita internet para el f
      que el modelo detecta en partes.
    - También se suman las manchas verdes sin detección (naranja, `source=exg`). Pensado para lotes
      en barbecho, donde todo lo verde es maleza.
-   - Limpieza de falsos positivos: se descartan las manchas cuyo verde más intenso (`exg_pico`) no
-     llega a `green_min_peak_exg` (rastrojo o suelo apenas verdoso) y las detecciones del modelo
-     sin verde.
-   - Todo se ajusta en la sección **Ajustes** y se aplica con **Aplicar ajustes** (el mapa conserva el zoom).
+   - Limpieza de falsos positivos: se descartan las manchas cuyo verde más intenso (`verde_pico`) no
+     llega al mínimo de su grupo (modelo o sin detección; rastrojo o suelo apenas verdoso). Las
+     detecciones del modelo sin verde se descartan salvo que se marque "Conservar detecciones sin verde".
+   - La sección **Ajustes** agrupa los controles por a qué manchas afectan (todas, las del modelo en rojo,
+     las sin detección en naranja) y deja el umbral ExG y el recorte del borde, que casi no se tocan, en
+     **Avanzado**. Se aplica con **Aplicar ajustes** (el mapa conserva el zoom).
 4. **Prescripción:** une los polígonos de maleza en zonas de aplicación y asigna las dosis.
-   - **Buffer positivo / negativo:** buffer +X, disolver y buffer −Y.
+   - **Buffer:** un solo valor d; cada polígono se agranda 2×d, se disuelve y se reduce d (queda un margen
+     de d alrededor de la maleza).
    - **Fondo** (opcional): agrega el resto del lote como otra zona, con su propia dosis. El lote es el
      perímetro cargado o, si no hay, el área con datos del orto. Sin marcarlo, el archivo lleva solo la zona de
      maleza. El perfil Case IH Pro 700 / NH IntelliView III-IV se carga como límite y nunca lleva fondo.
