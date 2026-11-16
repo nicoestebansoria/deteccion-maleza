@@ -47,9 +47,14 @@ que controla una salida `<lote>_<monitor>` contra su perfil), `calibrar` (script
 
 ## Pipeline actual de la app
 
-Ventana Qt: panel izquierdo con pestañas Detección / Entrenamiento y mapa folium en un
-QWebEngineView a la derecha. Los cálculos largos (vista previa, detección, polígonos) corren en hilos
-(`Task`); los sliders recalculan con un debounce de 400 ms y el mapa se redibuja conservando el encuadre.
+Ventana Qt: panel izquierdo con pestaña Detección y mapa folium en un QWebEngineView a la derecha. Los
+cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan con
+un debounce de 400 ms y el mapa se redibuja conservando el encuadre.
+
+Ocultos a pedido del usuario (2026-11-16), no eliminados del código: el selector de modelo (siempre usa
+`predict.weights` de config.yaml; `self.weights_combo` sigue existiendo, solo que `box.hide()`) y las
+pestañas Entrenamiento y Revisión (temporal) (`tabs.addTab(...)` comentado en `app.py`, `TrainingTab` y
+`revision_rapida.ReviewTab` siguen ahí). Volver a mostrarlos cuando haga falta reentrenar o revisar nuevo.
 
 1. **Ortomosaico:** la app arranca vacía (2026-11-09: ya no lista `data/orthos`); se abre con **Abrir…** desde
    cualquier carpeta. Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
@@ -85,7 +90,7 @@ QWebEngineView a la derecha. Los cálculos largos (vista previa, detección, pol
      la salida es la prescripción. `polygonize.export` sigue para el CLI (`maleza predict`).
    - Resultado típico en el orto de prueba (conf 0.35): unos 2020 polígonos y unos 6220 m²
      (a 10 cm eran 1470 y 5050 m²).
-4. **Pestaña Entrenamiento:** ver el pool de entrenamiento y el estado de las corridas, y
+4. **Pestaña Entrenamiento (oculta, ver arriba):** ver el pool de entrenamiento y el estado de las corridas, y
    reentrenar en segundo plano (`launch_training`, con un dataset por corrida en `data/datasets/<nombre>`).
 
 ## Calibración de ajustes (`maleza calibrar`, 2026-11-03)

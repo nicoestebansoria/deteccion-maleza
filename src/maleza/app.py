@@ -333,9 +333,11 @@ class MainWindow(QMainWindow):
 
         tabs = QTabWidget()
         tabs.addTab(self._scroll(self._build_detection_panel()), "Detección")
-        tabs.addTab(self._scroll(TrainingTab(self)), "Entrenamiento")
-        from maleza.revision_rapida import ReviewTab  # TEMPORAL: revision_rapida
-        tabs.addTab(self._scroll(ReviewTab(self)), "Revisión (temporal)")
+        # Ocultas a pedido del usuario (2026-11-16): no hacen falta por ahora. El código sigue acá
+        # (TrainingTab arriba, ReviewTab en revision_rapida.py) para volver a mostrarlas más adelante.
+        # tabs.addTab(self._scroll(TrainingTab(self)), "Entrenamiento")
+        # from maleza.revision_rapida import ReviewTab  # TEMPORAL: revision_rapida
+        # tabs.addTab(self._scroll(ReviewTab(self)), "Revisión (temporal)")
         tabs.setMinimumWidth(380)
 
         self.view = QWebEngineView()
@@ -371,6 +373,10 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         lay = QVBoxLayout(panel)
 
+        # Selector de modelo oculto a pedido del usuario (2026-11-16): por ahora se usa siempre el
+        # predeterminado de config.yaml (predict.weights). self.weights_combo sigue existiendo (lo
+        # sigue usando el resto de la app, p. ej. self.weights()) pero no se muestra; _load_lists()
+        # lo deja en ese default. Si se vuelve a mostrar la pestaña Entrenamiento, mostrar esto también.
         box = QGroupBox("Modelo")
         bl = QVBoxLayout(box)
         self.weights_combo = QComboBox()
@@ -379,6 +385,7 @@ class MainWindow(QMainWindow):
         self.weights_msg.hide()
         bl.addWidget(self.weights_msg)
         lay.addWidget(box)
+        box.hide()
 
         box = QGroupBox("1. Ortomosaico")
         bl = QVBoxLayout(box)
