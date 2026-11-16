@@ -9,6 +9,11 @@ Porte local del notebook de Colab de detección de malezas en ortomosaicos de dr
 `legacy/app_streamlit.py`).
 Ver [README.md](README.md) para instalación y uso.
 
+Skills de Claude Code del proyecto (2026-11-16) en `.claude/skills/`: `abrir-app`, `verificar-prescripcion` (script
+que controla una salida `<lote>_<monitor>` contra su perfil), `calibrar` (script que ubica la config actual en
+`calibracion.csv`), `revisar-orto-nuevo` (pipeline de la app sin UI + recortes para revisar a ojo), `reentrenar` y
+`actualizar-contexto`.
+
 ## Entorno
 
 - Venv con uv (`.venv`, Python 3.12). Torch en CPU: no hay CUDA (Intel Ultra 7 155H + Arc iGPU).
