@@ -110,6 +110,17 @@ chicos.
    cualquier carpeta. Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
    El recorte se hace con un perímetro cargado o **dibujado en el mapa** (polígono o rectángulo, Leaflet.draw): el mapa
    avisa por la consola de JS (`mapa.DRAWN_PREFIX`, `MapPage`) y `lote.drawn_lot` lo convierte en una capa de un lote.
+   **Vista rápida y preparación en segundo plano (2026-11-17, pedido del usuario):** el mapa ya no espera al orto
+   a resolución completa. La vista previa sale del archivo elegido (aunque esté en grados) y, con recorte,
+   recortada al lote (`_preview_key` = (orto elegido, recorte), `_request_preview`). La copia en UTM y el recorte a
+   resolución completa siguen en segundo plano, con la barra de progreso (que antes del arreglo de ese día no
+   mostraba texto). Se puede dibujar y tocar Recortar mientras se reproyecta (el recorte queda guardado con
+   `perim["for"]`, y al terminar la reproyección no se vuelve a buscar el lote, que lo pisaría; el lote dibujado ya
+   no se busca nunca). "Detectar" se puede tocar antes: queda en espera (`detect_queued`, badge "En espera") y
+   arranca solo cuando el orto está listo. Medido con "RGB. Px 5" (en grados): mapa a los 3 s (antes ~211 s), recorte
+   visible a los 6 s, detección arrancando sola al terminar la reproyección y el recorte (133 s). La sección "Área de
+   trabajo" ya no dice "Todo el orto" sin perímetro, y la fila de datos del orto (tamaño, resolución...) se oculta
+   hasta que hay uno listo, en vez de mostrar "— · — · — · —".
 2. **Detección:** sobre el .tif con ventana deslizante (1024 px, 200 de solape), con
    conf = `review_conf_min` (0.1). Las cajas duplicadas entre tiles se eliminan por solape:
    IoU, o IoS para cajas truncadas en el borde del tile.
@@ -134,6 +145,13 @@ chicos.
      zoom 18, teselas a resolución completa de `tiles.TileServer` (servidor HTTP local en 127.0.0.1,
      puerto aleatorio, lee el .tif con WarpedVRT a EPSG:3857). Ambas en un panel propio debajo de los
      polígonos. Una pantalla en zoom 21 carga en ~0.5 s.
+   - `mapa.ortho_preview` (reescrita 2026-11-17): lee el orto ya reducido, por franjas en 8 hilos
+     (`_read_reduced`), y reproyecta a EPSG:3857 solo esa imagen chica. Antes reproyectaba el orto entero con
+     WarpedVRT y lo leía dos veces: 139 s en Lote26, 146 s en RGB Px 5; ahora 1-2 s, y 6 s en RGB Px 2.5 (1 GB).
+     Los ortos reales no tienen overviews, así que igual hay que descomprimir todo; `GDAL_NUM_THREADS` no
+     ayuda en lecturas reducidas (probado), las franjas en paralelo sí. Con `clip=` lee solo la ventana del lote.
+     ortomosaico_2/3/4 son multiespectrales (5 bandas float32): la vista sale negra, igual que antes (la app es
+     para RGB).
    - El mapa folium muestra los polígonos (las cajas se prenden con un checkbox o el selector de capas). El orto se reproyecta
      a EPSG:3857 con WarpedVRT; sin eso quedaba corrido hasta 12 m.
    - El botón de exportar polígonos (GPKG/GeoJSON/SHP) se sacó de la app a pedido del usuario (2026-11-08);

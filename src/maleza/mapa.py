@@ -4,6 +4,7 @@ import html
 import io
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import folium
 import numpy as np
@@ -12,11 +13,17 @@ from branca.element import MacroElement
 from folium.plugins import Draw
 from jinja2 import Template
 from PIL import Image
+from affine import Affine
 from rasterio.enums import Resampling
-from rasterio.vrt import WarpedVRT
-from rasterio.warp import transform_bounds
+from rasterio.features import geometry_mask
+from rasterio.transform import array_bounds
+from rasterio.warp import calculate_default_transform, reproject, transform_bounds
+from rasterio.windows import Window, from_bounds
+
+from maleza.lote import perimeter_in
 
 PREVIEW_MAX_PX = 2048
+PREVIEW_WORKERS = min(8, os.cpu_count() or 1)  # más de 8 hilos no acelera (medido con los ortos reales)
 LOT_LABEL_STYLE = ("transform:translate(-50%,-50%);width:max-content;background:rgba(0,0,0,.6);color:#fff;"
                    "padding:1px 6px;border-radius:3px;font:12px sans-serif")
 DRAWN_PREFIX = "RECORTE_DIBUJADO:"  # así avisa el mapa a la app, por la consola de JS, del polígono dibujado
@@ -102,28 +109,74 @@ class _DrawBridge(MacroElement):
         self.pick = pick  # abrir el mapa ya marcando la dirección de la pasada
 
 
-def ortho_preview(path):
+def _read_reduced(path, win, out_w, out_h):
+    """RGB (bandas 1-3) y máscara de datos válidos de `win`, reducidos a out_w x out_h. Lee por franjas en paralelo,
+    cada una con su propio handle del archivo: sin overviews hay que descomprimir todo el orto igual, y GDAL lo hace en
+    un solo hilo aun con GDAL_NUM_THREADS (probado). En "RGB. Px 2.5" (1 GB): ~60 s de una vez, ~6 s así."""
+    sy = win.height / out_h
+    edges = np.linspace(0, out_h, PREVIEW_WORKERS * 4 + 1).astype(int)
+
+    def strip(i):
+        o0, o1 = edges[i], edges[i + 1]
+        if o1 <= o0:
+            return o0, o1, None, None
+        w = Window(win.col_off, win.row_off + o0 * sy, win.width, (o1 - o0) * sy)
+        with rasterio.open(path) as src:
+            rgb = src.read([1, 2, 3], window=w, out_shape=(3, o1 - o0, out_w), resampling=Resampling.average)
+            mask = src.dataset_mask(window=w, out_shape=(o1 - o0, out_w), resampling=Resampling.nearest)
+        return o0, o1, rgb, mask
+
+    with ThreadPoolExecutor(PREVIEW_WORKERS) as pool:
+        parts = [p for p in pool.map(strip, range(len(edges) - 1)) if p[2] is not None]
+    rgb = np.empty((3, out_h, out_w), parts[0][2].dtype)
+    mask = np.empty((out_h, out_w), bool)
+    for o0, o1, r, m in parts:
+        rgb[:, o0:o1], mask[o0:o1] = r, m > 0
+    return rgb, mask
+
+
+def ortho_preview(path, clip=None):
     """Imagen reducida del ortomosaico (WebP con transparencia) + bounds en WGS84 para superponer en el mapa.
 
-    Leaflet estira el ImageOverlay linealmente en Web Mercator: si la imagen quedara en su CRS
-    original (ej. UTM) se dibujaría girada/corrida (en el orto de prueba, hasta 12 m en las
-    esquinas). Por eso se reproyecta a EPSG:3857 antes.
+    Lee el orto ya reducido (_read_reduced), en su CRS original, y reproyecta solo esa imagen chica a EPSG:3857.
+    Antes se reproyectaba el orto entero con un WarpedVRT y se leía dos veces (colores y máscara): en los ortos
+    reales (13000-27000 px, sin overviews) tardaba de 2 a varios minutos; así, de 1 a 6 s (2026-11-17). Igual hay
+    que reproyectar: Leaflet estira el ImageOverlay linealmente en Web Mercator, y en UTM la imagen se dibujaría
+    girada/corrida (en el orto de prueba, hasta 12 m en las esquinas). Sirve para ortos en cualquier CRS, también
+    en grados, así que se puede mostrar antes de terminar la copia en UTM.
+
+    clip: perímetro (GeoDataFrame, cualquier CRS). Lee solo esa ventana y deja transparente lo de afuera: muestra
+    el recorte enseguida, sin esperar al orto recortado a resolución completa.
     """
-    with rasterio.open(path) as src, WarpedVRT(src, crs="EPSG:3857", resampling=Resampling.bilinear) as vrt:
-        scale = max(vrt.width, vrt.height) / PREVIEW_MAX_PX
-        out_w, out_h = int(vrt.width / max(scale, 1)), int(vrt.height / max(scale, 1))
-        rgb = vrt.read([1, 2, 3], out_shape=(3, out_h, out_w), resampling=Resampling.average)
-        rgb = np.moveaxis(rgb, 0, -1)
-        if rgb.dtype != np.uint8:  # ortos de 16 bits: estirar al rango 2-98%
-            lo, hi = np.percentile(rgb[rgb > 0], [2, 98]) if (rgb > 0).any() else (0, 1)
-            rgb = (np.clip((rgb - lo) / max(hi - lo, 1), 0, 1) * 255).astype(np.uint8)
-        # máscara de datos válidos (banda alfa / nodata del raster + áreas fuera tras reproyectar)
-        alpha = vrt.dataset_mask(out_shape=(out_h, out_w), resampling=Resampling.nearest).astype(np.uint8)
-        buf = io.BytesIO()
-        # WebP: ~10 veces más liviano que PNG; va embebido en el HTML del mapa en cada redibujo
-        Image.fromarray(np.dstack([rgb, alpha])).save(buf, format="WEBP", quality=85)
-        # en 3857 el rectángulo está alineado con lon/lat: estos bounds son exactos
-        bounds = transform_bounds("EPSG:3857", "EPSG:4326", *vrt.bounds)
+    with rasterio.open(path) as src:
+        win = Window(0, 0, src.width, src.height)
+        geom = None
+        if clip is not None:
+            geom = perimeter_in(clip, src.crs)
+            win = from_bounds(*geom.bounds, transform=src.transform).round_offsets().round_lengths()
+            win = win.intersection(Window(0, 0, src.width, src.height))
+        scale = max(max(win.width, win.height) / PREVIEW_MAX_PX, 1)
+        out_w, out_h = max(1, int(win.width / scale)), max(1, int(win.height / scale))
+        transform = src.window_transform(win) * Affine.scale(win.width / out_w, win.height / out_h)
+        crs = src.crs
+    rgb, alpha = _read_reduced(path, win, out_w, out_h)
+    if geom is not None:
+        alpha &= geometry_mask([geom], out_shape=(out_h, out_w), transform=transform, invert=True)
+    if rgb.dtype != np.uint8:  # ortos de 16 bits o float: estirar al rango 2-98%
+        lo, hi = np.percentile(rgb[rgb > 0], [2, 98]) if (rgb > 0).any() else (0, 1)
+        rgb = (np.clip((rgb - lo) / max(hi - lo, 1), 0, 1) * 255).astype(np.uint8)
+
+    left, bottom, right, top = array_bounds(out_h, out_w, transform)
+    dst_transform, dst_w, dst_h = calculate_default_transform(crs, "EPSG:3857", out_w, out_h, left, bottom, right, top)
+    rgba = np.zeros((4, dst_h, dst_w), np.uint8)  # fuera de la imagen: transparente
+    common = dict(src_transform=transform, src_crs=crs, dst_transform=dst_transform, dst_crs="EPSG:3857")
+    reproject(rgb, rgba[:3], resampling=Resampling.bilinear, **common)
+    reproject(alpha.astype(np.uint8) * 255, rgba[3], resampling=Resampling.nearest, **common)
+    buf = io.BytesIO()
+    # WebP: ~10 veces más liviano que PNG; va embebido en el HTML del mapa en cada redibujo
+    Image.fromarray(np.moveaxis(rgba, 0, -1)).save(buf, format="WEBP", quality=85)
+    # en 3857 el rectángulo está alineado con lon/lat: estos bounds son exactos
+    bounds = transform_bounds("EPSG:3857", "EPSG:4326", *array_bounds(dst_h, dst_w, dst_transform))
     return buf.getvalue(), bounds
 
 

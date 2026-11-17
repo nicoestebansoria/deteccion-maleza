@@ -321,6 +321,11 @@ general (el fondo de la ventana ya lo da `QMainWindow`, y cada contenedor con to
 regla por nombre). Confirmado con capturas en grafito y claro, con y sin datos en la barra de
 resultados, con el panel completo de Ajustes abierto.
 
+**Otro del paso 1 (2026-11-17):** el QSS dejaba las barras de progreso de 6 px con el texto transparente,
+así que no se leía "Reproyectando el ortomosaico a UTM… 37 %" ni "Detectando… tile 12/40". Pasó a 20 px con
+el texto en `text` y el relleno en un token nuevo, `progress` (el acento mezclado hacia `elevated` hasta que el
+texto encima llegue a 4.5:1: 4.59 / 4.57 / 4.66 en grafito / gris / claro).
+
 ## 6. Criterios de aceptación
 
 Estado al cerrar los 8 pasos (2026-11-16). Lo marcado como hecho se probó reconstruyendo la ventana sin

@@ -56,23 +56,25 @@ LOGO_PATH = Path(__file__).parent / "assets" / "logo.svg"  # ícono de la ventan
 #   el mapa para "verde sin detección" (#56B4E9, H=202°) para no confundirlos.
 # - claro: el control de REDISENO_UI.md (#8A8F86) da 2.88:1 sobre "elevated" (no llega a 3:1); se
 #   oscureció a #7E8379 (3.38:1) para cumplir WCAG 1.4.11. Resto de valores sin cambios.
+# - progress (relleno de las barras de progreso, 2026-11-17): el acento mezclado hacia "elevated" lo justo para
+#   que el texto de la barra ("Reproyectando… 23 %") se lea encima: 4.59 / 4.57 / 4.66:1 (grafito/gris/claro).
 THEMES = {
     "grafito": {
         "bg": "#121212", "panel": "#1E1E1E", "elevated": "#2A2A2A",
         "text": "#E6E6E6", "text2": "#A3A3A3", "control": "#808080",
-        "accent": "#7AA2F7", "on_accent": "#121212",
+        "accent": "#7AA2F7", "on_accent": "#121212", "progress": "#526690",
         "warn": "#FFB74D", "error": "#F28B82",
     },
     "gris": {
         "bg": "#262626", "panel": "#303030", "elevated": "#3B3B3B",
         "text": "#EDEDED", "text2": "#B3B3B3", "control": "#8A8A8A",
-        "accent": "#8FD694", "on_accent": "#1A1A1A",
+        "accent": "#8FD694", "on_accent": "#1A1A1A", "progress": "#58715A",
         "warn": "#FFB74D", "error": "#F28B82",
     },
     "claro": {
         "bg": "#F4F5F2", "panel": "#FFFFFF", "elevated": "#EEF0EC",
         "text": "#1A1D1A", "text2": "#5B635B", "control": "#7E8379",
-        "accent": "#2E7D32", "on_accent": "#FFFFFF",
+        "accent": "#2E7D32", "on_accent": "#FFFFFF", "progress": "#549457",
         "warn": "#8A5300", "error": "#B71C1C",
     },
 }
@@ -191,9 +193,9 @@ QCheckBox::indicator:checked {{background: {t['accent']}; border-color: {t['acce
 QRadioButton::indicator:checked {{background: {t['accent']}; border-color: {t['accent']};}}
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{border-color: {t['elevated']};}}
 
-QProgressBar {{background: {t['elevated']}; border: none; border-radius: 3px; height: 6px; text-align: center;
-              color: transparent;}}
-QProgressBar::chunk {{background: {t['accent']}; border-radius: 3px;}}
+QProgressBar {{background: {t['elevated']}; border: none; border-radius: 4px; min-height: 20px; text-align: center;
+              color: {t['text']}; font-size: 9pt;}}
+QProgressBar::chunk {{background: {t['progress']}; border-radius: 4px;}}
 
 QTableWidget {{background: {t['panel']}; color: {t['text']}; border: 1px solid {t['elevated']};
               gridline-color: {t['elevated']}; selection-background-color: {_rgba(t['accent'], 45)};
@@ -612,7 +614,15 @@ class MainWindow(QMainWindow):
         self.tiles = TileServer()          # orto a resolución completa en el mapa al acercarse
         self.footprints = {}               # orto -> polígono del área con datos (para excluir el borde)
         self.green_cache = OrderedDict()   # (orto, umbral, res, cierre, motas, ventana pico) -> green_components, máx. 2
-        self.previews = {}                 # orto -> (data URI de la vista previa, bounds)
+        # (orto elegido, recorte o None) -> (data URI de la vista previa, bounds). Se arma del archivo que eligió el
+        # usuario (en cualquier CRS) y, con recorte, recortada al lote: se ve enseguida, sin esperar la copia en UTM
+        # ni el recorte a resolución completa, que siguen en segundo plano (_preview_key, _request_preview).
+        self.previews = {}
+        self._previews_pending = set()
+        self._map_key = None               # vista previa que muestra el mapa (al cambiar, se vuelve a encuadrar)
+        self.detect_queued = None          # _preview_key con "Detectar" pedido antes de que el orto esté listo
+        self._sections_opened_for = None   # orto para el que ya se abrieron las secciones 1 y 2
+        self._bands = {}                   # orto elegido -> cantidad de bandas (para habilitar Detectar antes)
         self.info = None
         self.utm = {}                      # orto elegido -> con cuál se trabaja: él mismo, o su copia en UTM si venía
         #                                    en grados (None mientras se reproyecta)
@@ -833,7 +843,10 @@ class MainWindow(QMainWindow):
         bl.addLayout(row)
         # Una sola línea (REDISENO_UI.md 3.1): los valores ya incluyen su unidad/etiqueta
         # ("14151 x 9494 px", "5.0 cm/px"...), así que no hace falta repetir "Tamaño:", "Resolución:".
-        self.info_form = QHBoxLayout()
+        # Oculta hasta que hay un orto listo (show_ortho): vacía era una fila de "— · — · — · —" (pedido 2026-11-17).
+        self.info_row = QWidget()
+        self.info_form = QHBoxLayout(self.info_row)
+        self.info_form.setContentsMargins(0, 0, 0, 0)
         self.info_lbls = {k: QLabel("—") for k in ("Tamaño", "Resolución", "Bandas", "CRS")}
         for i, (k, w) in enumerate(self.info_lbls.items()):
             w.setObjectName("hint")
@@ -842,7 +855,8 @@ class MainWindow(QMainWindow):
                 self.info_form.addWidget(label("·", "hint"))
             self.info_form.addWidget(w)
         self.info_form.addStretch(1)
-        bl.addLayout(self.info_form)
+        self.info_row.hide()
+        bl.addWidget(self.info_row)
         self.ortho_msg = label("", "warn")
         self.ortho_msg.hide()
         bl.addWidget(self.ortho_msg)
@@ -1146,7 +1160,7 @@ class MainWindow(QMainWindow):
         """Badges de las 4 secciones plegables (REDISENO_UI.md 3.2): de las mismas condiciones que ya
         dibujan self.perim_lbl, detect_btn, apply_btn y rx_status. El texto cambia, no solo el color."""
         if not self.lots:
-            area = "Todo el orto"
+            area = ""  # sin perímetro: antes decía "Todo el orto"; se sacó a pedido del usuario (2026-11-17)
         elif self.lots["manual"]:
             area = "Recorte dibujado"
         else:
@@ -1156,7 +1170,13 @@ class MainWindow(QMainWindow):
         self.area_section.set_done(bool(self.ortho()))
 
         detecting = self.progress.isVisible()
-        self.detect_section.set_badge("Detectando…" if detecting else ("Completa" if self.det else "Pendiente"))
+        if detecting:
+            badge = "Detectando…"
+        elif self.detect_queued:
+            badge = "En espera"  # se tocó Detectar y el orto a resolución completa todavía se prepara
+        else:
+            badge = "Completa" if self.det else "Pendiente"
+        self.detect_section.set_badge(badge)
         self.detect_section.set_done(bool(self.det) and not detecting)
 
         if self.det is None:  # nada que aplicar todavía: ni "sin aplicar" ni "aplicado" es correcto
@@ -1241,13 +1261,12 @@ class MainWindow(QMainWindow):
         out = utm_path(selected, self.cfg["paths"]["outputs_dir"])
         for w in (self.ortho_combo, self.open_btn):
             w.setEnabled(False)
-        for w in self.info_lbls.values():
-            w.setText("—")
+        self.info_row.hide()
         self.ortho_msg.hide()
         self.clip_progress.setValue(0)
         self.clip_progress.setFormat("Reproyectando el ortomosaico a UTM… %p%")
         self.clip_progress.show()
-        self.view.setHtml(self._map_placeholder("Reproyectando el ortomosaico a UTM…"))
+        # el mapa no espera: la vista previa sale del original en grados (_request_preview)
 
         def job(emit):
             if not is_fresh(out, selected):
@@ -1290,7 +1309,7 @@ class MainWindow(QMainWindow):
 
     def on_drawn(self, geometry):
         """Polígono terminado en el mapa: pasa a ser la capa de lotes y se aplica con Recortar, como un perímetro."""
-        if not self.base_ortho() or not self.lots_combo.isEnabled():  # hay un recorte o una detección en curso
+        if not self.ortho_combo.currentData() or not self.lots_combo.isEnabled():  # recorte o detección en curso
             self.perim_lbl.setText("Esperá a que termine el proceso en curso y volvé a dibujar el recorte.")
             self.render_map()
             return
@@ -1311,10 +1330,12 @@ class MainWindow(QMainWindow):
         self.lots_combo.addItem("Todo el ortomosaico (sin recortar)")
         for nombre, ha in zip(lots["nombre"], lots["ha"]):
             self.lots_combo.addItem(f"{nombre} · {ha:,.1f} ha")
+        if manual:  # el dibujado es el lote: no hace falta buscarlo en el orto (on_selection_changed no lo busca)
+            self.lots_combo.setCurrentIndex(1)
         self.lots_combo.blockSignals(False)
         self.lots_combo.setVisible(len(lots) > 1)
         self.clip_btn.show()
-        self.perim_lbl.setText(self._lots_status())
+        self.perim_lbl.setText(self._lots_status("Tocá Recortar para aplicarlo." if manual else ""))
         self.on_selection_changed()
         self.render_map()
 
@@ -1376,7 +1397,9 @@ class MainWindow(QMainWindow):
         gdf = lot_perimeter(path, lots, i)
         if self.lots["manual"]:  # el nombre también titula la exportación; el id queda solo en "recorte"
             gdf["nombre"] = DRAWN_LABEL
-        self.perim = {"path": path, "gdf": gdf, "recorte": gdf["recorte"].iloc[0], "i": i}
+        # "for": orto elegido al aplicarlo (si se aplicó durante la reproyección, al terminar no se vuelve a buscar el lote)
+        self.perim = {"path": path, "gdf": gdf, "recorte": gdf["recorte"].iloc[0], "i": i,
+                      "for": self.ortho_combo.currentData()}
 
     def selected_lot(self):
         """Posición en la capa del lote elegido; -1 con 'Todo el ortomosaico'."""
@@ -1391,10 +1414,12 @@ class MainWindow(QMainWindow):
     def _update_clip_btn(self):
         """Recortar se habilita solo si lo elegido difiere de lo que ya está aplicado."""
         selected, applied = self.selected_lot(), self.perim["i"] if self.perim else -1
-        self.draw_btn.setEnabled(bool(self.base_ortho()) and self.lots_combo.isEnabled())
+        # alcanza con el orto elegido, aunque se esté reproyectando: el recorte se ve enseguida en la vista previa y
+        # el de resolución completa arranca solo cuando termina la copia en UTM
+        chosen = bool(self.ortho_combo.currentData())
+        self.draw_btn.setEnabled(chosen and self.lots_combo.isEnabled())
         self.clip_btn.setText("Volver al ortomosaico completo" if selected < 0 and self.perim else "Recortar")
-        self.clip_btn.setEnabled(bool(self.lots and self.base_ortho()) and self.lots_combo.isEnabled()
-                                 and selected != applied)
+        self.clip_btn.setEnabled(bool(self.lots) and chosen and self.lots_combo.isEnabled() and selected != applied)
 
     def apply_clip(self):
         self.perim = None
@@ -1452,6 +1477,7 @@ class MainWindow(QMainWindow):
                 return
             self.clips[key] = out
             self.on_selection_changed()
+            self.render_map()  # el zoom cercano (teselas) pasa del orto entero al recortado
 
         def fail():
             end()
@@ -1461,11 +1487,20 @@ class MainWindow(QMainWindow):
 
     def on_selection_changed(self, *_):
         selected = self.ortho_combo.currentData()
+        if selected and selected != self._sections_opened_for:  # orto nuevo: abrir 1 y 2 (REDISENO_UI.md 3.2)
+            self._sections_opened_for = selected
+            self.area_section.set_open(True)
+            self.detect_section.set_open(True)
         if selected and selected not in self.utm:
             self.prepare_ortho(selected)
+        self._request_preview()  # el mapa no espera a la copia en UTM ni al recorte a resolución completa
         base = self.base_ortho()
         if base and self.lots and self.lot_auto != (base, self.lots["path"]):
-            self._detect_lot(base)
+            if self.lots["manual"] or (self.perim and self.perim["for"] == selected):
+                # dibujado, o recorte ya aplicado mientras se reproyectaba: buscar el lote lo pisaría
+                self.lot_auto = (base, self.lots["path"])
+            else:
+                self._detect_lot(base)
         if base and self.perim and (base, self.perim["recorte"]) not in self.clips:
             self.start_clip(base)
         self._update_clip_btn()
@@ -1475,24 +1510,39 @@ class MainWindow(QMainWindow):
             self.clear_prescription()  # era de los resultados anteriores: no debe quedar dibujada en el mapa
             self._set_result_enabled(False)
             self.render_map()
+        if self.detect_queued is not None and self.detect_queued != self._preview_key():
+            self.detect_queued = None  # se pidió para otro orto u otro recorte
         self.detect_btn.setText("Volver a detectar" if self.det else "Detectar malezas")
-        self._refresh_sections()
-        if not path:
-            self.detect_btn.setEnabled(False)
+        if not path:  # el orto a resolución completa se está preparando (copia en UTM o recorte)
+            if self.detect_queued:
+                self.detect_btn.setText("Detecta al terminar de prepararse el orto…")
+            self.detect_btn.setEnabled(bool(selected) and not self.detect_queued and self._can_detect(selected))
+            self._refresh_sections()
             return
         if self.info is None or self.info["path"] != path:
             self.show_ortho(path)
         self.detect_btn.setEnabled(bool(self.weights()) and self.info["bandas"] >= 3)
+        self._refresh_sections()
+        if self.detect_queued and self.detect_btn.isEnabled():  # "Detectar" se tocó antes: ahora sí
+            self.detect_queued = None
+            self.detect()
+
+    def _can_detect(self, selected):
+        """Hay modelo y el orto elegido es RGB (se mira el archivo original: el procesado todavía no está)."""
+        if selected not in self._bands:
+            self._bands[selected] = ortho_info(selected)["bandas"]
+        return bool(self.weights()) and self._bands[selected] >= 3
 
     def show_ortho(self, path):
-        self.area_section.set_open(True)  # al abrir un orto: abrir 1 y 2 (REDISENO_UI.md 3.2)
-        self.detect_section.set_open(True)
+        """Datos y avisos del orto ya listo para procesar (la copia en UTM o el recorte). Las secciones 1 y 2 las
+        abre on_selection_changed al elegir el orto, sin esperar a esto."""
         info = ortho_info(path)
         self.info = dict(info, path=path)
         res = f"{info['res'][0] * 100:.1f} cm/px" if not info["geografico"] else f"{info['res'][0]:.2e}°"
         for k, v in {"Tamaño": f"{info['ancho']} x {info['alto']} px", "Resolución": res,
                      "Bandas": f"{info['bandas']} ({info['dtype']})", "CRS": info["crs"]}.items():
             self.info_lbls[k].setText(v)
+        self.info_row.show()
 
         train_res = self.cfg["predict"].get("train_resolution_m")
         msg, kind = "", "warn"
@@ -1512,29 +1562,56 @@ class MainWindow(QMainWindow):
         self.ortho_msg.style().polish(self.ortho_msg)  # reaplica el estilo según el objectName
         self.ortho_msg.setText(msg)
         self.ortho_msg.setVisible(bool(msg))
+        # la vista previa no sale de acá: ya la pidió on_selection_changed (_request_preview), del archivo
+        # elegido, antes de que estuviera listo este (la copia en UTM o el recorte)
 
-        self.map_name = None  # orto nuevo: encuadrarlo
-        if path in self.previews:
-            self.render_map()
+    def _preview_key(self):
+        """Qué vista previa corresponde mostrar: (orto elegido, recorte o None)."""
+        selected = self.ortho_combo.currentData()
+        if not selected:
+            return None
+        return selected, self.perim["recorte"] if self.perim else None
+
+    def _request_preview(self):
+        """Arma (en segundo plano, unos segundos) la vista previa que corresponde, si no está hecha. Sale del archivo
+        elegido, aunque esté en grados, y recortada al lote si hay recorte: así el mapa muestra el orto y el recorte
+        enseguida, mientras la copia en UTM y el recorte a resolución completa siguen en segundo plano."""
+        key = self._preview_key()
+        if key is None:
             return
-        self.view.setHtml(self._map_placeholder("Preparando la vista del ortomosaico…"))
+        if key in self.previews:
+            if key != self._map_key:  # se volvió a un orto o recorte ya visto: mostrarlo
+                self.render_map()
+            return
+        if self._map_key is None or self._map_key[0] != key[0]:  # otro orto: el mapa anterior ya no sirve
+            self.view.setHtml(self._map_placeholder("Preparando la vista del ortomosaico…"))
+        if key in self._previews_pending:
+            return
+        self._previews_pending.add(key)
+        clip = self.perim["gdf"] if self.perim else None
 
         def job(_):
             # embebida como data URI: el visor no carga imágenes file:// desde la página del mapa
-            img, bounds = ortho_preview(path)
-            return path, "data:image/webp;base64," + base64.b64encode(img).decode(), bounds
+            img, bounds = ortho_preview(key[0], clip=clip)
+            return "data:image/webp;base64," + base64.b64encode(img).decode(), bounds
 
         def done(res):
-            p, url, bounds = res
-            self.previews[p] = (url, bounds)
-            if p == self.ortho():
+            self._previews_pending.discard(key)
+            self.previews[key] = res
+            if key == self._preview_key():
                 self.render_map()
 
-        self.run(job, done)
+        self.run(job, done, on_fail=lambda: self._previews_pending.discard(key))
 
     # ---------- 2. detección ----------
 
     def detect(self):
+        if not self.ortho():
+            # el orto a resolución completa (copia en UTM o recorte) todavía se está preparando: queda en espera y
+            # on_selection_changed la lanza cuando esté (pedido 2026-11-17: no esperar para tocar Detectar)
+            self.detect_queued = self._preview_key()
+            self.on_selection_changed()
+            return
         path, weights, cfg = self.ortho(), self.weights(), self.cfg
         perim = self.perimeter_geom(path)
         for w in (self.detect_btn, self.weights_combo, self.ortho_combo, self.lots_combo, self.clip_btn):
@@ -1888,11 +1965,16 @@ class MainWindow(QMainWindow):
     # ---------- mapa ----------
 
     def render_map(self):
-        """Redibuja el mapa conservando el encuadre actual (salvo con un orto recién elegido)."""
-        path = self.ortho()
-        if path not in self.previews:
+        """Redibuja el mapa conservando el encuadre actual (salvo con otro orto u otro recorte: ahí lo encuadra)."""
+        key = self._preview_key()
+        if key not in self.previews:
             return
-        url, bounds = self.previews[path]
+        if key != self._map_key:
+            self._map_key, self.map_name = key, None
+        url, bounds = self.previews[key]
+        # teselas a resolución completa (desde zoom 18): el orto recortado si ya está; si no, el entero (o el original
+        # en grados mientras se reproyecta)
+        path = self.ortho() or self.base_ortho() or key[0]
         if self.pass_line:  # flecha de otro campo: no sirve para este orto
             (lat, lon), (w, s, e, n) = self.pass_line[0], bounds
             if not (s <= lat <= n and w <= lon <= e):
