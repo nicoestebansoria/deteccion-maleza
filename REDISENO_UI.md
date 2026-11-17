@@ -311,6 +311,16 @@ del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo
 
 Un commit por paso en `dev`. No mergear a `prod`.
 
+**Bug encontrado después de cerrar los 8 pasos (2026-11-17):** el usuario abrió la app real y la vio
+"completamente rota" — cada `QLabel`/`QWidget` sin fondo propio (título de sección, badge, chevron,
+etc.) se pintaba con un recuadro opaco de `bg` encima del fondo `panel`/`elevated` del contenedor, por
+la regla general `QWidget {background: ...}` del paso 1. Se notó recién ahora porque hace falta un
+contenedor con un tono *distinto* al fondo general detrás de texto suelto para que se vea (apareció con
+`sectionHeader`/`appHeader`, que son de los pasos 2 y 3). Arreglo: sacar `background` de esa regla
+general (el fondo de la ventana ya lo da `QMainWindow`, y cada contenedor con tono propio tiene su
+regla por nombre). Confirmado con capturas en grafito y claro, con y sin datos en la barra de
+resultados, con el panel completo de Ajustes abierto.
+
 ## 6. Criterios de aceptación
 
 Estado al cerrar los 8 pasos (2026-11-16). Lo marcado como hecho se probó reconstruyendo la ventana sin

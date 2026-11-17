@@ -42,6 +42,15 @@ panel por pasos), 8 pasos, un commit por paso en `dev`. Resumen:
 punta en la app real con estos 8 pasos aplicados (si se tocó la lógica, fue solo para quitar un texto
 duplicado en apply_btn; nada del pipeline). Antes de dar el rediseño por cerrado, probarlo así.
 
+**Bug grave encontrado y arreglado (2026-11-17):** al abrir la app real después del commit de los
+8 pasos, se veía "completamente rota": cada texto suelto (títulos de sección, badges, flechas) tenía un
+recuadro opaco tapando el fondo del contenedor. Causa: la regla general `QWidget {background: ...}`
+del tema (paso 1) le pintaba un fondo propio a todo widget sin uno explícito, sobre cualquier contenedor
+de otro tono detrás. Solo se notaba donde había texto suelto sobre un contenedor con tono distinto al
+fondo general — no existía antes del paso 2/3. Arreglado sacando `background` de esa regla; ver
+REDISENO_UI.md para el detalle. Confirmado con capturas, pero **todavía no se volvió a abrir la app real**
+después de este arreglo puntual — haría falta reabrirla para confirmarlo a ojo una vez más.
+
 ## Entorno
 
 - Venv con uv (`.venv`, Python 3.12). Torch en CPU: no hay CUDA (Intel Ultra 7 155H + Arc iGPU).

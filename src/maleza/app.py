@@ -130,8 +130,13 @@ def build_qss(t):
     """QSS generado desde los tokens: nada de hex sueltos abajo de esta función."""
     hover, pressed = _mix(t["accent"], "#000000", 0.12), _mix(t["accent"], "#000000", 0.22)
     return f"""
-QWidget {{background: {t['bg']}; color: {t['text']}; font-size: 10pt;
+QWidget {{color: {t['text']}; font-size: 10pt;
          selection-background-color: {t['accent']}; selection-color: {t['on_accent']};}}
+/* Sin "background" acá: con una regla general QWidget{{background:...}}, cada QLabel/QWidget sin
+   fondo propio pinta su color opaco dentro de su propio rectángulo, tapando el fondo del contenedor
+   (se veía como un recuadro fantasma alrededor de cada texto dentro de sectionHeader/appHeader/etc.,
+   hallado el 2026-11-17). El fondo general lo da QMainWindow más abajo; cada contenedor con un tono
+   propio (panel/elevated) ya tiene su propia regla por nombre.*/
 QToolTip {{background: {t['elevated']}; color: {t['text']}; border: 1px solid {t['control']}; padding: 4px 6px;}}
 QMainWindow, QDialog {{background: {t['bg']};}}
 
