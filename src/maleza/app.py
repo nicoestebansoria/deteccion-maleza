@@ -206,6 +206,18 @@ QLabel#error {{color: {t['error']};}}
 QLabel#hint {{color: {t['text2']};}}
 QFrame#section {{margin: 3px 0;}}
 QWidget#appHeader {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
+
+QWidget#sectionCard {{background: {t['panel']}; border: 1px solid {t['elevated']}; border-radius: 8px;
+                     margin-bottom: 8px;}}
+QWidget#sectionHeader {{background: transparent; border: none; border-bottom: none; border-radius: 8px;}}
+QWidget#sectionHeader:hover {{background: {_rgba(t['accent'], 18)};}}
+QWidget#sectionHeader:focus {{border: 2px solid {t['accent']};}}
+QLabel#sectionDot {{border: 2px solid {t['accent']}; border-radius: 12px; color: {t['accent']};
+                   font-weight: 700; font-size: 9pt;}}
+QLabel#sectionDot[done="true"] {{background: {t['accent']}; color: {t['on_accent']}; border: none;}}
+QLabel#sectionBadge {{color: {t['text2']}; font-size: 9pt;}}
+QLabel#sectionBadge[warn="true"] {{color: {t['warn']}; background: {_rgba(t['warn'], 40)};
+                                   padding: 2px 8px; border-radius: 10px;}}
 """
 
 
@@ -348,6 +360,125 @@ class Collapsible(QWidget):
 
     def addWidget(self, w):
         self.content_lay.addWidget(w)
+
+
+class _ClickableWidget(QWidget):
+    """Encabezado de Section: responde a click y, para que Tab/Enter/Espacio funcionen igual que en un
+    botón (REDISENO_UI.md, criterios de aceptación), a teclado."""
+    clicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+class Section(QWidget):
+    """Sección plegable del panel izquierdo (REDISENO_UI.md 3.2), reemplaza los QGroupBox numerados.
+
+    A diferencia de Collapsible, varias Section pueden estar abiertas a la vez: el estado de cada una es
+    independiente (no es un acordeón exclusivo). addWidget/addLayout agregan al cuerpo, así que migrar un
+    QGroupBox alcanza con cambiar cómo se crea la sección: el resto del código que le agrega widgets no
+    cambia.
+    """
+    toggled = Signal(bool)
+
+    def __init__(self, number, title, open=False):
+        super().__init__()
+        self.setObjectName("sectionCard")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.number = number
+        self._open = open
+
+        self.header = _ClickableWidget()
+        self.header.setObjectName("sectionHeader")
+        self.header.setCursor(Qt.PointingHandCursor)
+        self.header.setMinimumHeight(44)
+        self.header.setAccessibleName(title)
+        self.dot = QLabel()
+        self.dot.setObjectName("sectionDot")
+        self.dot.setFixedSize(24, 24)
+        self.dot.setAlignment(Qt.AlignCenter)
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet("font-weight: 600;")
+        self.badge = QLabel()
+        self.badge.setObjectName("sectionBadge")
+        self.chevron = label("▸", "hint")
+        self.chevron.setFixedWidth(14)
+
+        head_lay = QHBoxLayout(self.header)
+        head_lay.setContentsMargins(16, 0, 12, 0)
+        head_lay.setSpacing(10)
+        for w in (self.dot, title_lbl):
+            head_lay.addWidget(w)
+        head_lay.addStretch(1)
+        head_lay.addWidget(self.badge)
+        head_lay.addWidget(self.chevron)
+
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(16, 2, 16, 16)
+        self.body_layout.setSpacing(10)
+        self.body.setVisible(open)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.header)
+        lay.addWidget(self.body)
+
+        self.header.clicked.connect(self.toggle)
+        self.set_done(False)
+        self.set_badge("")
+        self._update_chevron()
+
+    def addWidget(self, w):  # para migrar un QGroupBox: bl = box.body_layout y el resto no cambia
+        self.body_layout.addWidget(w)
+
+    def addLayout(self, lo):
+        self.body_layout.addLayout(lo)
+
+    def toggle(self):
+        self.set_open(not self._open)
+
+    def set_open(self, open_):
+        if open_ == self._open:
+            return
+        self._open = open_
+        self.body.setVisible(open_)
+        self._update_chevron()
+        self.toggled.emit(open_)
+
+    def is_open(self):
+        return self._open
+
+    def _update_chevron(self):
+        self.chevron.setText("▾" if self._open else "▸")
+
+    def set_done(self, done):
+        """El círculo pasa a tilde cuando ya pasó algo en la sección (ver MainWindow._refresh_sections)."""
+        self.dot.setText("✓" if done else str(self.number))
+        self.dot.setProperty("done", done)
+        self.dot.style().unpolish(self.dot)
+        self.dot.style().polish(self.dot)
+
+    def set_badge(self, text, warn=False):
+        """El texto del badge cambia con el estado, no solo el color (criterio de accesibilidad del doc)."""
+        self.badge.setText(text)
+        self.badge.setProperty("warn", warn)
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
 
 
 class TrainingTab(QWidget):
@@ -577,8 +708,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(box)
         box.hide()
 
-        box = QGroupBox("1. Ortomosaico")
-        bl = QVBoxLayout(box)
+        self.area_section = box = Section(1, "Área de trabajo", open=True)
+        bl = box.body_layout
         row = QHBoxLayout()
         self.ortho_combo = QComboBox()
         self.ortho_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -631,8 +762,8 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.clip_progress)
         lay.addWidget(box)
 
-        box = QGroupBox("2. Detección")
-        bl = QVBoxLayout(box)
+        self.detect_section = box = Section(2, "Detección")
+        bl = box.body_layout
         self.detect_btn = QPushButton("Detectar malezas")
         self.detect_btn.setObjectName("primary")
         self.detect_btn.setDefault(True)
@@ -643,8 +774,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(box)
 
         pc = self.cfg["polygonize"]
-        self.settings_box = box = QGroupBox("3. Ajustes")
-        bl = QVBoxLayout(box)
+        self.settings_box = box = Section(3, "Ajustes de polígonos")
+        bl = box.body_layout
         self.s_area = FloatSlider("Área mínima de mancha (m²)", 0.02, 1.0, 0.02, pc.get("green_min_area_m2", 0.1),
                                   "Piso general: manchas más chicas se ignoran, tengan o no detección.")
         bl.addWidget(self.s_area)
@@ -699,8 +830,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(box)
 
         rc = self.cfg.get("prescripcion", {})
-        self.rx_box = box = QGroupBox("4. Prescripción")
-        bl = QVBoxLayout(box)
+        self.rx_box = box = Section(4, "Prescripción")
+        bl = box.body_layout
         self.s_buffer = FloatSlider("Buffer (m)", 0.0, 20.0, 0.5, rc.get("buffer_m", 1.0),
                                     "Agranda cada polígono el doble de este valor, une los que se tocan y reduce este "
                                     "valor. Queda un margen de esta medida alrededor de la maleza.")
@@ -872,6 +1003,35 @@ class MainWindow(QMainWindow):
             for c in self.cards.values():
                 c.set("—")
             self.status.setText("")
+        self._refresh_sections()
+
+    def _refresh_sections(self):
+        """Badges de las 4 secciones plegables (REDISENO_UI.md 3.2): de las mismas condiciones que ya
+        dibujan self.perim_lbl, detect_btn, apply_btn y rx_status. El texto cambia, no solo el color."""
+        if not self.lots:
+            area = "Todo el orto"
+        elif self.lots["manual"]:
+            area = "Recorte dibujado"
+        else:
+            n = len(self.lots["gdf"])
+            area = f"Perímetro: {n} lote{'s' if n != 1 else ''}"
+        self.area_section.set_badge(area)
+        self.area_section.set_done(bool(self.ortho()))
+
+        detecting = self.progress.isVisible()
+        self.detect_section.set_badge("Detectando…" if detecting else ("Completa" if self.det else "Pendiente"))
+        self.detect_section.set_done(bool(self.det) and not detecting)
+
+        if self.det is None:  # nada que aplicar todavía: ni "sin aplicar" ni "aplicado" es correcto
+            self.settings_box.set_badge("Pendiente")
+            self.settings_box.set_done(False)
+        else:
+            sin_aplicar = self.apply_btn.isEnabled()
+            self.settings_box.set_badge("Sin aplicar" if sin_aplicar else "Aplicado", warn=sin_aplicar)
+            self.settings_box.set_done(not sin_aplicar)
+
+        self.rx_box.set_badge("Generada" if self.rx is not None else "Pendiente")
+        self.rx_box.set_done(self.rx is not None)
 
     # ---------- utilidades ----------
 
@@ -1177,6 +1337,7 @@ class MainWindow(QMainWindow):
             self._set_result_enabled(False)
             self.render_map()
         self.detect_btn.setText("Volver a detectar" if self.det else "Detectar malezas")
+        self._refresh_sections()
         if not path:
             self.detect_btn.setEnabled(False)
             return
@@ -1185,6 +1346,8 @@ class MainWindow(QMainWindow):
         self.detect_btn.setEnabled(bool(self.weights()) and self.info["bandas"] >= 3)
 
     def show_ortho(self, path):
+        self.area_section.set_open(True)  # al abrir un orto: abrir 1 y 2 (REDISENO_UI.md 3.2)
+        self.detect_section.set_open(True)
         info = ortho_info(path)
         self.info = dict(info, path=path)
         res = f"{info['res'][0] * 100:.1f} cm/px" if not info["geografico"] else f"{info['res'][0]:.2e}°"
@@ -1240,6 +1403,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.progress.setFormat("Cargando modelo…")
         self.progress.show()
+        self._refresh_sections()
 
         def job(emit):
             if weights not in self.models:
@@ -1261,6 +1425,9 @@ class MainWindow(QMainWindow):
 
         def done(det):
             self.det = det
+            self.area_section.set_open(False)  # al terminar la detección: plegar 1 y 2, abrir 3
+            self.detect_section.set_open(False)
+            self.settings_box.set_open(True)
             self._set_result_enabled(True)
             end()
             self.recompute_polys()
@@ -1274,6 +1441,7 @@ class MainWindow(QMainWindow):
             self.apply_btn.setEnabled(True)
             self.apply_btn.setText("Aplicar ajustes (hay cambios)")
             self.apply_btn.setDefault(True)
+            self._refresh_sections()
 
     def apply_settings(self):
         self.recompute_polys()
@@ -1306,6 +1474,7 @@ class MainWindow(QMainWindow):
         self.apply_btn.setEnabled(False)  # se reactiva al mover un ajuste (o si el cálculo falla)
         self.apply_btn.setText("Aplicar ajustes")
         self.apply_btn.setDefault(False)
+        self._refresh_sections()
         det, p, cfg = self.det, self.params(), self.cfg
         self.status.setText("Calculando polígonos… (la primera vez se calcula la máscara de verde)")
 
@@ -1340,6 +1509,7 @@ class MainWindow(QMainWindow):
             self.poly_busy = self.poly_pending = False
             self.status.setText("Error al calcular los polígonos.")
             self.apply_btn.setEnabled(True)
+            self._refresh_sections()
 
         self.run(job, done, on_fail=fail)
 
@@ -1448,6 +1618,8 @@ class MainWindow(QMainWindow):
         self.rx_export_btn.setEnabled(False)
         for i in range(2):
             self.rx_table.item(i, 2).setText("—")
+        self.rx_box.set_badge("Pendiente")
+        self.rx_box.set_done(False)
 
     def lot_boundary(self, det):
         """Límite del lote: el perímetro cargado o, sin perímetro, el área con datos del orto."""
@@ -1490,6 +1662,8 @@ class MainWindow(QMainWindow):
             if job_id != self.rx_job or p is not self.polys:  # se pidió otra o cambiaron los polígonos mientras se calculaba
                 return
             self.rx, self.rx_boundary = rx, boundary
+            self.rx_box.set_badge("Generada")
+            self.rx_box.set_done(True)
             self.rx_btn.setText("Generar prescripción")
             s, u = summary(rx, boundary.area), args["unit"]
             self.rx_table.item(0, 2).setText(f"{s['maleza_ha']:.2f}")

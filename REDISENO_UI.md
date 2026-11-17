@@ -244,7 +244,24 @@ del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo
    (un solo tab no aporta nada sin Entrenamiento/Revisión) y el encabezado del orto (3.1) pasó a una
    sola línea (`info_lbls` en un QHBoxLayout en vez de QFormLayout; mismos labels, mismas claves).
    Probado con capturas de la ventana reconstruida sin la app real.
-3. Widget `Section` y migración de los grupos 1–4, conservando todas las conexiones de señales.
+3. ✅ (2026-11-16) Widget `Section` (clase nueva en `app.py`, junto a `Collapsible`) y migración de los
+   grupos 1–4: `area_section` (antes "1. Ortomosaico", renombrada "Área de trabajo" como en la tabla de
+   3.2), `detect_section`, `settings_box` y `rx_box` (estos dos ya existían con ese nombre; solo cambió
+   de qué clase son). Ningún widget de adentro se recreó: `bl = box.body_layout` en vez de
+   `bl = QVBoxLayout(box)`, el resto de cada bloque sin tocar. "5. Resultado" queda como QGroupBox (lo
+   reemplaza la barra de resultados en el paso 6, no este paso).
+   - Badges (`_refresh_sections`, junto a `_set_result_enabled`): de las mismas condiciones que ya
+     existían (`self.lots`/`self.perim`, `self.det`, `self.progress.isVisible()`, `self.apply_btn.isEnabled()`,
+     `self.rx`). Ajuste sobre la tabla original: la sección 3 agrega un tercer estado "Pendiente" (ni "sin
+     aplicar" ni "aplicado" tiene sentido antes de detectar una vez; se notó recién al probarlo con datos).
+   - Varias secciones abiertas a la vez: cada Section tiene su propio booleano (`_open`), no un acordeón
+     exclusivo. Apertura automática: al abrir un orto (1 y 2); al terminar la detección (plegar 1 y 2,
+     abrir 3). "Al aplicar: dejar 3 abierta" no necesitó código (nada la cierra).
+   - Teclado: el encabezado es un QWidget con foco (Tab lo alcanza) que responde a click y a
+     Enter/Espacio/Return, con el foco visible (QSS `:focus`). Probado con QTest (click y tecla).
+   - Probado reconstruyendo la ventana sin la app real: estado inicial, las 4 secciones con datos
+     simulados (circulo con tilde + badge), las 4 abiertas a la vez con el contenido (incluidas las
+     franjas rojo/naranja de Ajustes, intactas), y el toggle por mouse y por teclado.
 4. Básico/Avanzado en Ajustes.
 5. Pie fijo con «Aplicar ajustes».
 6. Barra de resultados sobre el mapa.
