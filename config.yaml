@@ -5,6 +5,10 @@
 #   MyDrive/weed_detection/labels/                       -> data/labels/
 #   MyDrive/weed_detection/runs/                         -> runs/   (para reusar best.pt)
 
+ui:
+  tema: grafito  # grafito (gris muy oscuro, acento azul, predeterminado) | gris | claro. REDISENO_UI.md.
+                 # Sin selector en la app todavía (paso 8 del rediseño): se lee una sola vez al abrir.
+
 paths:
   tiles_dir: data/tiles
   labels_dir: data/labels

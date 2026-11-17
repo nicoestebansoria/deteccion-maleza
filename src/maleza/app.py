@@ -18,6 +18,7 @@ from pathlib import Path
 import torch  # noqa: F401
 import rasterio
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
@@ -39,14 +40,171 @@ from maleza.train import launch_training, run_status
 
 RUNS_REFRESH_MS = 30_000     # refresco del estado de los entrenamientos
 
-STYLE = """
-QFrame#card {border: 1px solid rgba(128,128,128,.35); border-left: 6px solid #2e7d32; border-radius: 6px;}
-QLabel#cardLbl {color: #8a8a8a; font-size: 9pt;}
-QLabel#cardVal {font-size: 16pt;}
-QLabel#warn {color: #b26a00;}
-QLabel#error {color: #c62828;}
-QLabel#hint {color: #8a8a8a;}
-QFrame#section {margin: 3px 0;}
+# ---------- tema (REDISENO_UI.md, paso 1: tokens + QSS + QPalette) ----------
+#
+# Un solo lugar para los colores; nada de hex sueltos en los widgets. "grafito" (gris muy oscuro,
+# acento azul) es el tema elegido por el usuario (2026-11-16) y el predeterminado. "gris" (gris medio,
+# acento verde) y "claro" quedan como alternativas para cuando se implemente el selector de tema
+# (REDISENO_UI.md, paso 8; todavía no hecho: por ahora se lee una sola vez de config.yaml, ui.tema).
+#
+# Contraste (WCAG, recalculado 2026-11-16 con la fórmula de luminancia relativa):
+# - grafito: text 15.0/13.4/11.5:1, text2 7.4/6.6/5.7:1, accent 7.4/6.6/5.7:1, control 4.7/4.2/3.6:1
+#   (bg/panel/elevated). El acento #7AA2F7 (H=221°) se eligió bien separado en matiz del azul que usa
+#   el mapa para "verde sin detección" (#56B4E9, H=202°) para no confundirlos.
+# - claro: el control de REDISENO_UI.md (#8A8F86) da 2.88:1 sobre "elevated" (no llega a 3:1); se
+#   oscureció a #7E8379 (3.38:1) para cumplir WCAG 1.4.11. Resto de valores sin cambios.
+THEMES = {
+    "grafito": {
+        "bg": "#121212", "panel": "#1E1E1E", "elevated": "#2A2A2A",
+        "text": "#E6E6E6", "text2": "#A3A3A3", "control": "#808080",
+        "accent": "#7AA2F7", "on_accent": "#121212",
+        "warn": "#FFB74D", "error": "#F28B82",
+    },
+    "gris": {
+        "bg": "#262626", "panel": "#303030", "elevated": "#3B3B3B",
+        "text": "#EDEDED", "text2": "#B3B3B3", "control": "#8A8A8A",
+        "accent": "#8FD694", "on_accent": "#1A1A1A",
+        "warn": "#FFB74D", "error": "#F28B82",
+    },
+    "claro": {
+        "bg": "#F4F5F2", "panel": "#FFFFFF", "elevated": "#EEF0EC",
+        "text": "#1A1D1A", "text2": "#5B635B", "control": "#7E8379",
+        "accent": "#2E7D32", "on_accent": "#FFFFFF",
+        "warn": "#8A5300", "error": "#B71C1C",
+    },
+}
+DEFAULT_THEME = "grafito"
+
+
+def _rgb(hexcolor):
+    return tuple(int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _mix(hexcolor, other, amount):
+    """hexcolor mezclado hacia other (0 = hexcolor, 1 = other). Para estados hover/pressed: no depende
+    de si el tema es claro u oscuro, porque mezcla con negro sobre un color ya elegido por contraste."""
+    a, b = _rgb(hexcolor), _rgb(other)
+    return "#" + "".join(f"{round(x + (y - x) * amount):02x}" for x, y in zip(a, b))
+
+
+def _rgba(hexcolor, alpha):
+    r, g, b = _rgb(hexcolor)
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def _check_svg_path(color):
+    """Tilde del checkbox marcado. Una vez que el QSS define QCheckBox::indicator, Qt deja de dibujar la
+    tilde nativa: hay que darle una (si no, un checkbox marcado y uno sin marcar solo se distinguen por
+    el relleno). Qt no renderiza bien una data URI en `url()` (probado); se escribe un .svg en el temp
+    del sistema, uno por color, y se referencia por ruta."""
+    path = os.path.join(tempfile.gettempdir(), f"maleza_check_{color.lstrip('#')}.svg")
+    if not os.path.exists(path):
+        svg = (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
+              f"<path d='M3.5 8.5l3 3 5.5-6.5' fill='none' stroke='{color}' stroke-width='2' "
+              f"stroke-linecap='round' stroke-linejoin='round'/></svg>")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(svg)
+    return path.replace("\\", "/")
+
+
+def build_palette(t):
+    """QPalette para los widgets que el QSS no cubre del todo (popups, QMessageBox, scrollbars nativos)."""
+    p = QPalette()
+    roles = {
+        QPalette.Window: t["bg"], QPalette.WindowText: t["text"], QPalette.Base: t["panel"],
+        QPalette.AlternateBase: t["elevated"], QPalette.Text: t["text"], QPalette.Button: t["elevated"],
+        QPalette.ButtonText: t["text"], QPalette.Highlight: t["accent"], QPalette.HighlightedText: t["on_accent"],
+        QPalette.ToolTipBase: t["elevated"], QPalette.ToolTipText: t["text"], QPalette.PlaceholderText: t["text2"],
+        QPalette.BrightText: t["error"], QPalette.Link: t["accent"],
+    }
+    for role, color in roles.items():
+        p.setColor(role, QColor(color))
+    p.setColor(QPalette.Disabled, QPalette.Text, QColor(t["text2"]))
+    p.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(t["text2"]))
+    p.setColor(QPalette.Disabled, QPalette.WindowText, QColor(t["text2"]))
+    return p
+
+
+def build_qss(t):
+    """QSS generado desde los tokens: nada de hex sueltos abajo de esta función."""
+    hover, pressed = _mix(t["accent"], "#000000", 0.12), _mix(t["accent"], "#000000", 0.22)
+    return f"""
+QWidget {{background: {t['bg']}; color: {t['text']}; font-size: 10pt;
+         selection-background-color: {t['accent']}; selection-color: {t['on_accent']};}}
+QToolTip {{background: {t['elevated']}; color: {t['text']}; border: 1px solid {t['control']}; padding: 4px 6px;}}
+QMainWindow, QDialog {{background: {t['bg']};}}
+
+QScrollArea, QScrollArea > QWidget > QWidget {{background: {t['bg']}; border: none;}}
+QSplitter::handle {{background: {t['elevated']};}}
+
+QTabWidget::pane {{border: none; background: {t['bg']};}}
+QTabBar::tab {{background: transparent; color: {t['text2']}; padding: 8px 14px; border: none;}}
+QTabBar::tab:selected {{color: {t['text']}; font-weight: 600; border-bottom: 2px solid {t['accent']};}}
+QTabBar::tab:hover {{color: {t['text']};}}
+
+QGroupBox {{background: {t['panel']}; border: 1px solid {t['elevated']}; border-radius: 8px;
+           margin-top: 12px; padding-top: 8px;}}
+QGroupBox::title {{subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {t['text2']};}}
+
+QPushButton {{background: {t['elevated']}; color: {t['text']}; border: 1px solid {t['control']};
+             border-radius: 6px; padding: 5px 12px; min-height: 22px;}}
+QPushButton:hover {{background: {_rgba(t['accent'], 30)}; border-color: {t['accent']};}}
+QPushButton:pressed {{background: {_rgba(t['accent'], 55)};}}
+QPushButton:disabled {{color: {t['text2']}; border-color: {t['elevated']}; background: {t['panel']};}}
+QPushButton:flat {{border: none; background: transparent; padding: 2px 4px;}}
+QPushButton:flat:hover {{background: {_rgba(t['accent'], 20)};}}
+QPushButton#primary {{background: {t['accent']}; color: {t['on_accent']}; border: none; font-weight: 600;}}
+QPushButton#primary:hover {{background: {hover};}}
+QPushButton#primary:pressed {{background: {pressed};}}
+QPushButton#primary:disabled {{background: {t['elevated']}; color: {t['text2']};}}
+
+QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit {{background: {t['panel']}; color: {t['text']};
+                                                 border: 1px solid {t['control']}; border-radius: 6px;
+                                                 padding: 3px 6px; min-height: 22px;}}
+QComboBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled {{color: {t['text2']}; border-color: {t['elevated']};}}
+QComboBox::drop-down {{border: none; width: 20px;}}
+QComboBox QAbstractItemView {{background: {t['panel']}; color: {t['text']}; border: 1px solid {t['control']};
+                              selection-background-color: {t['accent']}; selection-color: {t['on_accent']};
+                              outline: none;}}
+
+QSlider::groove:horizontal {{height: 4px; background: {t['control']}; border-radius: 2px;}}
+QSlider::sub-page:horizontal {{height: 4px; background: {t['accent']}; border-radius: 2px;}}
+QSlider::add-page:horizontal {{height: 4px; background: {t['control']}; border-radius: 2px;}}
+QSlider::handle:horizontal {{width: 14px; height: 14px; margin: -6px 0; border-radius: 7px;
+                            background: {t['accent']}; border: none;}}
+QSlider::handle:horizontal:disabled {{background: {t['control']}; border: none;}}
+
+QCheckBox {{spacing: 8px;}}
+QCheckBox::indicator, QRadioButton::indicator {{width: 16px; height: 16px; border: 1px solid {t['control']};
+                                                border-radius: 4px; background: {t['panel']};}}
+QRadioButton::indicator {{border-radius: 8px;}}
+QCheckBox::indicator:checked {{background: {t['accent']}; border-color: {t['accent']};
+                               image: url({_check_svg_path(t['on_accent'])});}}
+QRadioButton::indicator:checked {{background: {t['accent']}; border-color: {t['accent']};}}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{border-color: {t['elevated']};}}
+
+QProgressBar {{background: {t['elevated']}; border: none; border-radius: 3px; height: 6px; text-align: center;
+              color: transparent;}}
+QProgressBar::chunk {{background: {t['accent']}; border-radius: 3px;}}
+
+QTableWidget {{background: {t['panel']}; color: {t['text']}; border: 1px solid {t['elevated']};
+              gridline-color: {t['elevated']}; selection-background-color: {_rgba(t['accent'], 45)};
+              selection-color: {t['text']};}}
+QHeaderView::section {{background: {t['elevated']}; color: {t['text2']}; border: none; padding: 4px 6px;}}
+
+QScrollBar:vertical, QScrollBar:horizontal {{background: {t['bg']}; border: none;}}
+QScrollBar::handle {{background: {t['control']}; border-radius: 4px; min-height: 24px; min-width: 24px;}}
+QScrollBar::handle:hover {{background: {t['text2']};}}
+QScrollBar::add-line, QScrollBar::sub-line {{height: 0; width: 0; border: none; background: none;}}
+
+QFrame#card {{border: 1px solid {t['elevated']}; border-left: 6px solid {t['accent']}; border-radius: 6px;
+             background: {t['panel']};}}
+QLabel#cardLbl {{color: {t['text2']}; font-size: 9pt;}}
+QLabel#cardVal {{font-size: 16pt;}}
+QLabel#warn {{color: {t['warn']};}}
+QLabel#error {{color: {t['error']};}}
+QLabel#hint {{color: {t['text2']};}}
+QFrame#section {{margin: 3px 0;}}
 """
 
 
@@ -438,6 +596,7 @@ class MainWindow(QMainWindow):
         box = QGroupBox("2. Detección")
         bl = QVBoxLayout(box)
         self.detect_btn = QPushButton("Detectar malezas")
+        self.detect_btn.setObjectName("primary")
         self.detect_btn.setDefault(True)
         self.progress = QProgressBar()
         self.progress.hide()
@@ -495,6 +654,7 @@ class MainWindow(QMainWindow):
 
         # los sliders no recalculan solos: se ajustan todos y se aplica con el botón
         self.apply_btn = QPushButton("Aplicar ajustes")
+        self.apply_btn.setObjectName("primary")
         self.apply_btn.setMinimumHeight(34)
         self.apply_btn.setEnabled(False)
         bl.addWidget(self.apply_btn)
@@ -581,6 +741,7 @@ class MainWindow(QMainWindow):
         self.rx_patch_note = label("", "hint")
         bl.addWidget(self.rx_patch_note)
         self.rx_btn = QPushButton("Generar prescripción")
+        self.rx_btn.setObjectName("primary")
         self.rx_btn.setMinimumHeight(34)
         bl.addWidget(self.rx_btn)
         self.rx_status = label("", "hint")
@@ -1409,7 +1570,9 @@ def main(cfg, config_path):
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Detección de malezas")
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    tema = THEMES.get(cfg.get("ui", {}).get("tema"), THEMES[DEFAULT_THEME])
+    app.setPalette(build_palette(tema))
+    app.setStyleSheet(build_qss(tema))
 
     def excepthook(exc_type, exc, tb):  # errores en la UI: avisar en vez de cerrar en silencio
         text = "".join(traceback.format_exception(exc_type, exc, tb))

@@ -14,6 +14,12 @@ que controla una salida `<lote>_<monitor>` contra su perfil), `calibrar` (script
 `calibracion.csv`), `revisar-orto-nuevo` (pipeline de la app sin UI + recortes para revisar a ojo), `reentrenar` y
 `actualizar-contexto`.
 
+**Rediseño de la interfaz en curso (2026-11-16):** spec completo en [REDISENO_UI.md](REDISENO_UI.md) (tema
+oscuro + panel por pasos, 8 pasos, un commit por paso en `dev`). Paso 1 hecho (tokens + QSS + QPalette; tema
+**grafito con acento azul `#7AA2F7`**, elegido por el usuario entre varias opciones con contraste WCAG
+verificado — ver la sección 0 del doc). Quedan los pasos 2 a 8 (barra superior, secciones plegables,
+Básico/Avanzado, pie fijo, barra de resultados, colores de capas del mapa, selector de tema).
+
 ## Entorno
 
 - Venv con uv (`.venv`, Python 3.12). Torch en CPU: no hay CUDA (Intel Ultra 7 155H + Arc iGPU).

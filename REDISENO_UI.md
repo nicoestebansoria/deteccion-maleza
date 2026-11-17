@@ -1,0 +1,273 @@
+# Rediseño de la interfaz: tema oscuro + panel por pasos
+
+Spec para implementar en `src/maleza/app.py` (PySide6). Antes de empezar, leer `CONTEXTO.md`.
+Trabajar en la rama `dev`. Mockups de referencia: lienzo de Claude Design «Rediseño app Detección de malezas»
+(propuesta A = base; de la propuesta B se toman la barra de resultados y el modo Básico/Avanzado).
+
+## 0. Decisiones tomadas (2026-11-16)
+
+Dos puntos del documento original quedaban abiertos entre el texto y los mockups visuales del lienzo. Se
+resolvieron así, con el usuario, antes de empezar el paso 1:
+
+- **Tema por defecto: grafito con acento azul**, no "B gris medio" como decía la versión original de este
+  doc. El usuario vio las tres paletas (B, A, claro) y prefirió A (grafito) con el acento cambiado de verde
+  a azul. La tabla de tokens de la sección 1.1 y el código ya reflejan esto (`THEMES["grafito"]` en
+  `app.py`, `DEFAULT_THEME = "grafito"`). "B gris medio" y "claro" quedan como alternativas para el
+  selector de tema (paso 8, todavía sin implementar).
+  - Acento elegido: **`#7AA2F7`** ("Tokyo Night Blue"). Contraste WCAG sobre grafito: 7.44:1 (bg
+    `#121212`), 6.62:1 (panel `#1E1E1E`), 5.70:1 (elevated `#2A2A2A`) — supera el mínimo de 4.6:1 que pide
+    la sección 1.2. Se eligió entre varios azules accesibles porque es el más separado en matiz (H=221°)
+    del azul que ya usa el mapa para la capa "verde sin detección" (`#56B4E9`, H=202°, sección 3): con un
+    azul más parecido (p. ej. `#64B5F6`, H=207°, o cualquier tono "cian") el acento de la interfaz se podía
+    confundir con esa capa del mapa. Texto sobre el acento: siempre oscuro (`on_accent: #121212`), porque
+    blanco da apenas 2.5:1 sobre `#7AA2F7` (no pasa).
+  - De paso, el control `#8A8F86` que proponía la sección 1.1 para el tema "claro" daba 2.88:1 sobre
+    `elevated` (no llega a 3:1, WCAG 1.4.11). Se oscureció a `#7E8379` (3.38:1). El resto de "claro" no
+    cambió.
+- **Barra de resultados: franja fija arriba del mapa, no flotante.** El mockup de la propuesta B la dibuja
+  superpuesta (`position: absolute`) sobre el mapa; el texto de la sección 2.6 pedía en cambio un QWidget
+  hermano del mapa en el mismo `QVBoxLayout` (no superpuesto). Se eligió el texto: menor riesgo técnico
+  (nunca puede quedar tapada por el `QWebEngineView`, no hay que reposicionarla a mano en cada resize) a
+  cambio de no ser pixel-perfect con el mockup. Vale también para los controles de dibujo/capas que en los
+  mockups aparecen flotando sobre el mapa: ya existen hoy como controles nativos de Leaflet (confirmado
+  comparando con el mockup "Actual.dc.html" del lienzo), no hace falta superponer widgets Qt nuevos.
+
+## 1. Alcance
+
+**Cambia:** estilo (QSS/QPalette), organización del panel izquierdo, ubicación de los resultados, colores de las
+capas de polígonos en el mapa.
+
+**No cambia (no tocar):**
+- La lógica: `Task`, hilos, debounce de 400 ms, caché de la máscara de verde, `polygonize_green`, detección.
+- `prescripcion.py`, los formatos de export y `docs/prescripciones_monitores.md`. Los colores del mapa son solo
+  de visualización y no deben llegar a ningún archivo exportado.
+- Los nombres de los atributos de widgets (`self.s_conf`, `self.s_exg`, `self.c_orphans`, `self.apply_btn`,
+  `self.rx_*`, `self.cards`, etc.): los handlers dependen de ellos. Mover widgets de layout, no recrearlos.
+- Valores por defecto, rangos y tooltips de los sliders (vienen de `config.yaml`).
+- Las pestañas Entrenamiento y Revisión (temporal): solo heredan el tema. (Nota 2026-11-16: están además
+  ocultas a pedido del usuario, sin relación con este rediseño — ver CONTEXTO.md.)
+
+## 2. Tema
+
+### 2.1 Tokens
+
+Definir los colores una sola vez (dict `THEMES`) y generar el QSS desde ahí. No dejar hex sueltos en el código.
+Tema por defecto: **grafito (acento azul)**, ver decisión en la sección 0. Dejar **B (gris medio)** y
+**claro** como alternativas.
+
+| Token | grafito (default, acento elegido 2026-11-16) | B gris medio | claro | Uso |
+|---|---|---|---|---|
+| `bg` | `#121212` | `#262626` | `#F4F5F2` | Fondo de ventana |
+| `panel` | `#1E1E1E` | `#303030` | `#FFFFFF` | Panel izquierdo, tarjetas |
+| `elevated` | `#2A2A2A` | `#3B3B3B` | `#EEF0EC` | Headers de sección, inputs, hover |
+| `text` | `#E6E6E6` | `#EDEDED` | `#1A1D1A` | Texto principal |
+| `text2` | `#A3A3A3` | `#B3B3B3` | `#5B635B` | Ayudas, rótulos secundarios |
+| `control` | `#808080` | `#8A8A8A` | `#7E8379` (corregido; ver sección 0) | Bordes de inputs, pista del slider, borde de checkbox |
+| `accent` | `#7AA2F7` (ver sección 0; reemplaza el verde original) | `#8FD694` | `#2E7D32` | Botón primario, handle del slider, check, paso activo |
+| `on_accent` | `#121212` | `#1A1A1A` | `#FFFFFF` | Texto sobre `accent` |
+| `warn` | `#FFB74D` | `#FFB74D` | `#8A5300` | Reemplaza `#b26a00` |
+| `error` | `#F28B82` | `#F28B82` | `#B71C1C` | Reemplaza `#c62828` |
+
+Grises **neutros (R=G=B)** a propósito en `bg`/`panel`/`elevated`: un fondo teñido altera la percepción del
+verde del ortomosaico (contraste simultáneo; criterio de ISO 12646 para evaluar imágenes). No agregar tinte
+verde ni azul al fondo.
+
+### 2.2 Contraste (verificado, WCAG 2.x)
+
+Relaciones calculadas para todas las combinaciones de la tabla (recalculado 2026-11-16 para el acento azul
+de grafito y el control corregido de claro; el resto, sin cambios):
+- Texto `text` ≥ 9.5:1 y `text2` ≥ 5.3:1 sobre cualquier superficie de cada tema (mínimo exigido: 4.5:1).
+- `accent`, `warn` y `error` ≥ 4.6:1 sobre cualquier superficie de su tema.
+- `control` sobre `panel` y `elevated` ≥ 3:1 (mínimo para controles, WCAG 1.4.11). **No usar `#808080` como
+  `control` en B:** sobre `elevated` de B (`#3B3B3B`) da 2.8:1 y no pasa (sí pasa en grafito, donde
+  `elevated` es más oscuro: 3.6:1).
+- La pista del slider **no** puede ser `elevated` sobre `panel` (≈1.3:1): usar `control`.
+
+Si se agrega o cambia un color, recalcular con la fórmula de luminancia relativa de WCAG y anotar el valor acá.
+
+### 2.3 Aplicación
+
+- Mantener `app.setStyle("Fusion")`. Setear además un `QPalette` con los tokens (Window, Base, Text,
+  Button, ButtonText, Highlight, HighlightedText, ToolTipBase, ToolTipText, PlaceholderText) para que los
+  widgets que no cubre el QSS (popups de QComboBox, QTableWidget, scrollbars, QMessageBox) no queden claros.
+- QSS a cubrir como mínimo: QWidget, QPushButton (normal / primario `#primary` / hover / pressed / disabled),
+  QComboBox y su popup, QDoubleSpinBox, QSlider (groove `control`, sub-page `accent`, handle `accent`),
+  QCheckBox::indicator (con tilde: ver nota de implementación más abajo), QProgressBar (chunk `accent`),
+  QTableWidget y su header, QScrollBar, QToolTip, QTabWidget/QTabBar, QSplitter::handle.
+  - **Nota de implementación (2026-11-16):** una vez que el QSS define `QCheckBox::indicator`, Qt deja de
+    dibujar la tilde nativa; hay que darle una imagen propia. Probado: un `image: url(...)` con data URI
+    en base64 **no** renderiza en Qt/PySide6 (aunque el mismo QSS con una ruta de archivo real sí). La
+    implementación escribe un `.svg` chico al temp del sistema (uno por color de tilde) y lo referencia
+    por ruta — ver `_check_svg_path` en `app.py`.
+  - El handle de `QSlider` necesita `border: none` explícito en su regla de QSS además de `background`:
+    sin eso, en algunos casos Qt sigue pintando el borde/relleno nativo (gris) en vez del `background`
+    del stylesheet.
+- Tipografía: nada por debajo de 9 pt en el panel (≈12 px); rótulos de sliders a 10 pt. La evidencia
+  (Piepenbrock et al.) muestra que el texto claro sobre fondo oscuro pierde legibilidad sobre todo con letra chica.
+- Foco visible: borde de 2 px `accent` en `:focus` para inputs y botones.
+- Placeholder del mapa (`self.view.setHtml(...)` antes de abrir un orto): usar `bg` y `text2`, no `#777` sobre blanco.
+
+### 2.4 Selector de tema
+
+Nielsen Norman Group recomienda permitir elegir el modo, porque con visión normal el modo claro se lee mejor.
+`ui.tema: grafito | gris | claro` en `config.yaml` (default `grafito`, paso 1 ya implementado) y un selector en
+la barra superior (paso 8, todavía no implementado: hoy se lee una sola vez al abrir la app). Cambiar de tema
+en caliente: regenerar QSS + QPalette y llamar `app.setStyleSheet` de nuevo.
+
+## 3. Estructura de la ventana
+
+```
+┌ Barra superior ──────────────────────────────────────────────────────────┐
+│ Detección de malezas │ [Detección] [Entrenamiento] [Revisión]  Modelo ▾ Tema ▾ │
+├──────────────────────────┬───────────────────────────────────────────────┤
+│ Orto: nombre · 5 cm/px · │ Barra de resultados: Lote · Con malezas ·     │
+│ CRS            [Abrir…]  │ Sin malezas · % a aplicar                     │
+│ ▸ 1 Área de trabajo  ✓   ├───────────────────────────────────────────────┤
+│ ▾ 3 Ajustes  Sin aplicar │                                               │
+│   (contenido)            │              Mapa (QWebEngineView)            │
+│ ▸ 4 Prescripción         │                                               │
+├──────────────────────────┤                                               │
+│ Cambios sin aplicar [Aplicar ajustes]                                    │
+└──────────────────────────┴───────────────────────────────────────────────┘
+```
+
+Nota (2026-11-16): la barra de resultados de este diagrama — su propia franja, no superpuesta al mapa — es
+la que se implementa. Ver la decisión de la sección 0 (el mockup de la propuesta B la dibuja flotando sobre
+el mapa; no es lo que se construye).
+
+- Las pestañas Detección / Entrenamiento / Revisión pasan a la barra superior (puede seguir siendo un
+  QTabWidget o un QStackedWidget con botones). El selector «Modelo» sale de su QGroupBox y va a la barra.
+  (Nota: hoy el selector de modelo y las pestañas Entrenamiento/Revisión están ocultos a pedido del
+  usuario, sin relación con el rediseño — ver CONTEXTO.md. Si siguen ocultos cuando se llegue a este paso,
+  la barra superior lleva solo el nombre de la app, sin tabs ni selector de modelo.)
+- Panel izquierdo: ancho inicial 400 px, mínimo 360 px (hoy `split.setSizes([420, 1080])` y mínimo 380).
+
+### 3.1 Encabezado del ortomosaico
+
+Reemplaza el grupo «1. Ortomosaico» en su parte de archivo: una fila compacta con el nombre del .tif (elidido),
+debajo `Tamaño · Resolución · Bandas · CRS` en una sola línea `text2`, y el botón «Abrir…». Los avisos de
+`self.ortho_msg` se muestran debajo en `warn`. `self.ortho_combo` puede quedar oculto si ya no se usa (la app
+arranca vacía desde 2026-11-09); confirmar antes de borrarlo.
+
+### 3.2 Secciones plegables (reemplazan los QGroupBox numerados)
+
+Crear un widget `Section(QWidget)`:
+- Header clickeable (QToolButton o QPushButton plano, alto ≥ 44 px) con: círculo de estado, número, título,
+  badge de estado a la derecha y flecha ▸/▾.
+- Contenido en un QWidget que se muestra/oculta. **Permitir varias secciones abiertas a la vez** (no acordeón
+  exclusivo): el flujo es iterativo y hay que poder ver Ajustes y Prescripción juntos. (El mockup interactivo
+  del lienzo abre una sola sección a la vez; se sigue el texto, no el mockup: un booleano de abierto/cerrado
+  por sección, no un único índice.)
+- Estado accesible: el texto del badge cambia, no solo el color.
+
+Secciones y estados:
+
+| # | Sección | Contenido (widgets existentes) | Estados del badge |
+|---|---|---|---|
+| 1 | Área de trabajo | `draw_btn`, `perim_btn`, `perim_clear`, `perim_lbl`, `lots_combo`, `clip_btn`, `clip_progress` | «Todo el orto» / «Perímetro: N lotes» / «Recorte dibujado» |
+| 2 | Detección | `detect_btn`, `progress` | «Pendiente» / «Detectando…» / «Completa» |
+| 3 | Ajustes de polígonos | ver 3.3 | «Sin aplicar» (`warn`) / «Aplicado» |
+| 4 | Prescripción | ver 3.4 | «Pendiente» / «Generada» |
+
+Al abrir un orto: abrir 1 y 2. Al terminar la detección: plegar 1 y 2, abrir 3. Al aplicar: dejar 3 abierta.
+El estado «Sin aplicar» debe salir de la misma condición que hoy habilita `self.apply_btn`.
+
+### 3.3 Ajustes: Básico / Avanzado
+
+Control segmentado (dos QPushButton checkables en un QButtonGroup exclusivo) arriba de la sección.
+
+- **Básico:** `s_conf`, `s_exg`, `c_orphans`.
+- **Avanzado** (además de lo básico): `s_orphan_area`, `s_orphan_peak` (en un bloque con fondo `elevated`
+  bajo `c_orphans`), y el subtítulo «Limpieza de falsos positivos» con `s_border`, `s_peak`, `s_area`, `c_keep`.
+- Ocultar un slider no debe resetear su valor: siguen aplicando aunque estén ocultos.
+  Si en Básico hay algún valor avanzado distinto del default de `config.yaml`, mostrar debajo
+  «N ajustes avanzados modificados» en `text2`.
+- Recordar el modo elegido en `ui.ajustes_modo` (o QSettings).
+
+Nota (2026-11-16): esto reemplaza la agrupación por tipo de mancha (modelo / sin detección / avanzado) hecha
+el 2026-11-16 en un commit previo al rediseño. Al implementar este paso, decidir con el usuario si el
+Básico/Avanzado de B convive con esa agrupación por color (rojo/naranja) o la reemplaza del todo.
+
+### 3.4 Prescripción
+
+Orden: `s_buffer` → `c_grid` + `s_grid` → `heading_btn` + `heading_lbl` → `c_bg` → `rx_table` → unidad →
+monitor + `rx_monitor_note` → subsección plegable «Agrandar manchones según la máquina» (`c_machine`,
+`s_section`, `s_speed`, `s_delay`, `rx_patch_note`) → fila con «Generar» (primario) y «Exportar…» (secundario)
+→ `rx_status`. No cambiar el texto de los monitores ni sus notas: vienen de `PROFILES`.
+
+### 3.5 Pie fijo del panel
+
+Fuera del QScrollArea, siempre visible: texto «Hay cambios sin aplicar» (`warn`, visible solo en ese estado)
+y `self.apply_btn` como botón primario. Mantener `setEnabled` tal como está hoy.
+
+### 3.6 Barra de resultados (reemplaza el grupo «5. Resultado»)
+
+Una fila de 4 bloques **encima del mapa, no flotante** (decisión 2026-11-16, sección 0): un QWidget en un
+QVBoxLayout junto con `self.view`, como hermano de layout, no superpuesto. Reusar `self.cards` (la clase
+`Card` con nuevo estilo, sin el borde izquierdo de 6 px). Etiquetas: «Lote», «Con malezas», «Sin malezas»,
+«A aplicar» (este último con fondo `accent` 15 % y texto `accent`). Números con dígitos tabulares.
+
+`self.status` pasa a una línea `text2` debajo de la barra. La leyenda y `c_boxes` se mueven a la barra o a un
+menú «Capas» a la derecha de la barra.
+
+## 4. Colores de las capas en el mapa
+
+Hoy: rojo = detectado por el modelo, naranja = verde sin detección. Rojo/naranja se confunden con protanopia,
+y el contorno rojo sobre vegetación verde es el par rojo-verde. Buscar dónde se definen en `mapa.py`.
+
+Propuesta (paleta Okabe-Ito), **a validar sobre el orto real**:
+- Modelo (`source` del modelo): borde `#CC79A7` 2 px continuo, relleno mismo color al 35–45 %.
+- Verde sin detección (`source=exg`): borde `#56B4E9` 2 px **punteado** (`dashArray: "6 4"`), relleno 25–35 %.
+- La diferencia de trazo (continuo/punteado) es obligatoria: no depender solo del color.
+- Actualizar la leyenda de la app con los mismos colores y nombrando el trazo.
+- Dejar los colores como constantes en `mapa.py` (o en `THEMES`) para poder volver atrás.
+- **Pendiente de decidir en este paso:** la franja de color de las secciones de Ajustes (`section()` en
+  `app.py`, agregada el 2026-11-16, rojo/naranja) hoy imita los colores actuales del mapa. Si este paso
+  los cambia a púrpura/azul, decidir si la franja de `section()` los sigue (para que seccion y mapa
+  concuerden) o se deja como está.
+
+Validación: captura del mapa en zoom 18 y 21 sobre `viscon-rgb-orthophoto-recortado.tif`, revisada con un
+simulador de daltonismo (protan, deutan, tritan). Si el púrpura se pierde sobre suelo desnudo, subir la opacidad
+del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo por validado sin que lo vea.
+
+## 5. Orden de implementación
+
+1. ✅ (2026-11-16) Tokens + QSS + QPalette (tema grafito, acento azul — ver decisión sección 0) sin tocar
+   el layout. `THEMES`, `build_qss`, `build_palette`, `DEFAULT_THEME` en `app.py`; `ui.tema` en
+   `config.yaml`. Los 3 botones principales (`detect_btn`, `apply_btn`, `rx_btn`) llevan
+   `objectName("primary")`. Probado con capturas de la ventana reconstruida sin la app real (sliders,
+   checkboxes con tilde, botones primarios, tabla, combos).
+2. Barra superior (pestañas, modelo, tema) y encabezado del orto.
+3. Widget `Section` y migración de los grupos 1–4, conservando todas las conexiones de señales.
+4. Básico/Avanzado en Ajustes.
+5. Pie fijo con «Aplicar ajustes».
+6. Barra de resultados sobre el mapa.
+7. Colores de capas en `mapa.py` + leyenda.
+8. Selector de tema (grafito / gris / claro).
+
+Un commit por paso en `dev`. No mergear a `prod`.
+
+## 6. Criterios de aceptación
+
+- [ ] El flujo completo funciona igual que antes: abrir orto → recorte dibujado y por perímetro → detectar →
+      mover sliders → aplicar → generar prescripción → exportar. Mismos resultados numéricos que antes del cambio
+      con los mismos ajustes.
+- [ ] Ningún hex suelto fuera de `THEMES` (y las constantes de capas del mapa).
+- [ ] Popups de combos, tabla de dosis, scrollbars, tooltips y QMessageBox respetan el tema.
+- [ ] Los sliders ocultos en Básico conservan su valor y se aplican.
+- [ ] Varias secciones pueden estar abiertas a la vez; los badges reflejan el estado real.
+- [ ] Teclado: Tab recorre los headers de sección y los controles; Enter/Espacio pliega y despliega.
+- [ ] Las capas del mapa se distinguen por trazo además de por color.
+- [ ] `outputs/app.log` sin errores nuevos al abrir con `abrir_app.bat`.
+
+## 7. Fuentes del criterio de diseño
+
+- Polaridad y legibilidad: Piepenbrock, Mayr & Buchner (2013), *Human Factors*, doi:10.1177/0018720813515509;
+  Piepenbrock et al. (2014), *Ergonomics*, doi:10.1080/00140139.2014.948496.
+- Elegir modo: Budiu, R. (2020), *Dark Mode vs. Light Mode*, Nielsen Norman Group.
+- Superficies grises y acentos desaturados: Material Design, *Dark theme* (m2.material.io/design/color/dark-theme).
+- Entorno neutro para evaluar imágenes: darktable, *color assessment* (ISO 12646).
+- Contraste: WCAG 2.1, 1.4.3 (texto 4.5:1) y 1.4.11 (controles 3:1).
+- Daltonismo: paleta Okabe & Ito (2008).
+- Mostrar lo avanzado bajo demanda y límites del asistente paso a paso: Nielsen Norman Group,
+  *Progressive Disclosure* y *Wizards*. Es recomendación de expertos, no resultado de experimentos controlados.
