@@ -28,8 +28,10 @@ oscuro + panel por pasos, 8 pasos, un commit por paso en `dev`). Pasos hechos:
 4. Básico/Avanzado en Ajustes: control segmentado arriba de la sección que solo esconde ExG y el borde
    (reemplaza al "Avanzado" plegable de ayer). El agrupamiento rojo/naranja sigue visible en los dos
    modos, a pedido del usuario. Modo recordado con QSettings (no en config.yaml).
+5. Pie fijo con "Aplicar ajustes" y "Hay cambios sin aplicar": queda fuera del scroll del panel, siempre
+   visible. El botón ya no cambia de texto al haber cambios (lo avisa el nuevo texto de al lado).
 
-Quedan los pasos 5 a 8 (pie fijo, barra de resultados, colores de
+Quedan los pasos 6 a 8 (barra de resultados, colores de
 capas del mapa, selector de tema).
 
 ## Entorno

@@ -206,6 +206,7 @@ QLabel#error {{color: {t['error']};}}
 QLabel#hint {{color: {t['text2']};}}
 QFrame#section {{margin: 3px 0;}}
 QWidget#appHeader {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
+QWidget#panelFooter {{background: {t['panel']}; border-top: 1px solid {t['elevated']};}}
 
 QWidget#sectionCard {{background: {t['panel']}; border: 1px solid {t['elevated']}; border-radius: 8px;
                      margin-bottom: 8px;}}
@@ -600,7 +601,15 @@ class MainWindow(QMainWindow):
         self.resize(1500, 920)
 
         tabs = QTabWidget()
-        tabs.addTab(self._scroll(self._build_detection_panel()), "Detección")
+        detection_tab = QWidget()
+        dt_lay = QVBoxLayout(detection_tab)
+        dt_lay.setContentsMargins(0, 0, 0, 0)
+        dt_lay.setSpacing(0)
+        # El scroll y el pie van por fuera de _build_detection_panel (REDISENO_UI.md 3.5): así
+        # "Aplicar ajustes" queda siempre a la vista, no se pierde al scrollear el panel.
+        dt_lay.addWidget(self._scroll(self._build_detection_panel()), 1)
+        dt_lay.addWidget(self._build_footer())
+        tabs.addTab(detection_tab, "Detección")
         # Ocultas a pedido del usuario (2026-11-16): no hacen falta por ahora. El código sigue acá
         # (TrainingTab arriba, ReviewTab en revision_rapida.py) para volver a mostrarlas más adelante.
         # tabs.addTab(self._scroll(TrainingTab(self)), "Entrenamiento")
@@ -666,6 +675,20 @@ class MainWindow(QMainWindow):
         area.setFrameShape(QFrame.NoFrame)
         area.setWidget(widget)
         return area
+
+    def _build_footer(self):
+        """Pie fijo del panel (REDISENO_UI.md 3.5): fuera del QScrollArea, para que "Aplicar ajustes" no
+        se pierda al scrollear. apply_btn/apply_warn ya existen (se crean en _build_detection_panel,
+        sección "3. Ajustes"); acá solo se ubican, su setEnabled/visibilidad no cambia."""
+        footer = QWidget()
+        footer.setObjectName("panelFooter")
+        footer.setAttribute(Qt.WA_StyledBackground, True)
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(16, 10, 16, 10)
+        fl.setSpacing(12)
+        fl.addWidget(self.apply_warn, 1)
+        fl.addWidget(self.apply_btn)
+        return footer
 
     def _build_detection_panel(self):
         panel = QWidget()
@@ -833,12 +856,16 @@ class MainWindow(QMainWindow):
             s.valueChanged.connect(self._update_advanced_note)
         self._update_advanced_note()
 
-        # los sliders no recalculan solos: se ajustan todos y se aplica con el botón
+        # Los sliders no recalculan solos: se ajustan todos y se aplica con el botón. apply_btn/apply_warn
+        # se crean acá pero viven en el pie fijo del panel (REDISENO_UI.md 3.5, _build_footer), no en esta
+        # sección: así no se pierden de vista al scrollear. (Se crean ahora, no en _build_footer, porque
+        # _set_result_enabled(False) más abajo ya los necesita.)
         self.apply_btn = QPushButton("Aplicar ajustes")
         self.apply_btn.setObjectName("primary")
         self.apply_btn.setMinimumHeight(34)
         self.apply_btn.setEnabled(False)
-        bl.addWidget(self.apply_btn)
+        self.apply_warn = label("Hay cambios sin aplicar", "warn")
+        self.apply_warn.hide()
         lay.addWidget(box)
 
         rc = self.cfg.get("prescripcion", {})
@@ -1037,10 +1064,12 @@ class MainWindow(QMainWindow):
         if self.det is None:  # nada que aplicar todavía: ni "sin aplicar" ni "aplicado" es correcto
             self.settings_box.set_badge("Pendiente")
             self.settings_box.set_done(False)
+            self.apply_warn.setVisible(False)
         else:
             sin_aplicar = self.apply_btn.isEnabled()
             self.settings_box.set_badge("Sin aplicar" if sin_aplicar else "Aplicado", warn=sin_aplicar)
             self.settings_box.set_done(not sin_aplicar)
+            self.apply_warn.setVisible(sin_aplicar)  # pie fijo (REDISENO_UI.md 3.5)
 
         self.rx_box.set_badge("Generada" if self.rx is not None else "Pendiente")
         self.rx_box.set_done(self.rx is not None)
@@ -1466,9 +1495,10 @@ class MainWindow(QMainWindow):
             self.adv_note.hide()
 
     def _settings_changed(self, *_):
+        # El texto del botón ya no cambia a "(hay cambios)": lo avisa "Hay cambios sin aplicar" en el
+        # pie fijo (_refresh_sections), sin duplicarlo.
         if self.det:
             self.apply_btn.setEnabled(True)
-            self.apply_btn.setText("Aplicar ajustes (hay cambios)")
             self.apply_btn.setDefault(True)
             self._refresh_sections()
 
@@ -1501,7 +1531,6 @@ class MainWindow(QMainWindow):
             return
         self.poly_busy = True
         self.apply_btn.setEnabled(False)  # se reactiva al mover un ajuste (o si el cálculo falla)
-        self.apply_btn.setText("Aplicar ajustes")
         self.apply_btn.setDefault(False)
         self._refresh_sections()
         det, p, cfg = self.det, self.params(), self.cfg

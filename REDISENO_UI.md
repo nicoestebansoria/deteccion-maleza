@@ -272,7 +272,16 @@ del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo
    calibración. Ocultar un slider no le resetea el valor (es solo `setVisible`, confirmado con pruebas).
    Probado reconstruyendo la ventana sin la app real: toggle por click, nota con y sin modificaciones,
    persistencia entre dos ventanas.
-5. Pie fijo con «Aplicar ajustes».
+5. ✅ (2026-11-16) Pie fijo con «Aplicar ajustes» (`_build_footer`). La pestaña Detección pasa a ser
+   [QScrollArea con el panel, pie fijo] en un QVBoxLayout, en vez de que el QScrollArea sea directamente
+   el contenido de la pestaña: así "Aplicar ajustes" y "Hay cambios sin aplicar" (`apply_warn`, nuevo)
+   quedan siempre visibles, no se pierden al scrollear. apply_btn/apply_warn se siguen creando en
+   "3. Ajustes" (`_build_detection_panel`, por el orden de construcción: `_set_result_enabled(False)`
+   los necesita antes de que exista el pie) pero ya no se agregan a esa sección, sino al pie.
+   Simplificación: el texto del botón ya no cambia a "Aplicar ajustes (hay cambios)" — lo avisa
+   "Hay cambios sin aplicar" sin duplicarlo. setEnabled no cambió.
+   Probado reconstruyendo la ventana chica a propósito (para forzar scroll): el pie queda fijo con el
+   contenido scrolleado hasta "5. Resultado".
 6. Barra de resultados sobre el mapa.
 7. Colores de capas en `mapa.py` + leyenda.
 8. Selector de tema (grafito / gris / claro).
