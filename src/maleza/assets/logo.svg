@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Logo de la app (ícono de la ventana y de la barra superior). Fondo = "panel" del tema grafito,
+       trazo = acento del tema grafito (#7AA2F7). -->
+  <rect width="256" height="256" rx="56" fill="#1E1E1E" />
+
+  <g fill="none" stroke="#7AA2F7" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Hexágono exterior segmentado (marco de escaneo/detección) -->
+    <path d="M 128 44 L 194 82 L 194 114" stroke-width="6" />
+    <path d="M 194 142 L 194 174 L 128 212 L 62 174 L 62 142" stroke-width="6" />
+    <path d="M 62 114 L 62 82 L 128 44" stroke-width="6" />
+
+    <!-- Hexágono interior continuo -->
+    <polygon points="128,62 178,91 178,165 128,194 78,165 78,91" stroke-width="5" />
+
+    <!-- Tallo central -->
+    <line x1="128" y1="186" x2="128" y2="118" stroke-width="5.5" />
+
+    <!-- Hoja superior (brote central) -->
+    <path d="M 128 118 C 114 104, 114 86, 128 74 C 142 86, 142 104, 128 118 Z" stroke-width="5.5" />
+
+    <!-- Hojas laterales superiores -->
+    <path d="M 128 140 C 106 140, 94 126, 98 108 C 116 108, 128 122, 128 140 Z" stroke-width="5.5" />
+    <path d="M 128 140 C 150 140, 162 126, 158 108 C 140 108, 128 122, 128 140 Z" stroke-width="5.5" />
+
+    <!-- Hojas laterales inferiores -->
+    <path d="M 128 168 C 102 168, 90 152, 94 134 C 114 134, 128 148, 128 168 Z" stroke-width="5.5" />
+    <path d="M 128 168 C 154 168, 166 152, 162 134 C 142 134, 128 148, 128 168 Z" stroke-width="5.5" />
+  </g>
+</svg>

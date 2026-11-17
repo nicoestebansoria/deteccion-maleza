@@ -99,6 +99,13 @@ desplegables, cuadros numéricos como la tabla de dosis). Lo hace un solo filtro
 cercana para que el panel siga scrolleando. Reemplaza a `NoWheelSlider`, que solo cubría los sliders.
 Los controles nuevos que se agreguen quedan cubiertos solos, sin tener que acordarse.
 
+Logo (2026-11-17, dado por el usuario): `src/maleza/assets/logo.svg` (`LOGO_PATH` en app.py), con el trazo
+cambiado a `#7AA2F7` para que coincida con el acento del tema grafito. Se usa como ícono de la ventana y
+de la barra de tareas (`main()` fija un AppUserModelID de Windows; sin eso la barra de tareas muestra el
+ícono de Python) y a 36 px junto al título en la barra superior. A 16 px, el tamaño del ícono en la barra
+de título de Windows, el dibujo se empasta: si molesta, hace falta una versión simplificada para tamaños
+chicos.
+
 1. **Ortomosaico:** la app arranca vacía (2026-11-09: ya no lista `data/orthos`); se abre con **Abrir…** desde
    cualquier carpeta. Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
    El recorte se hace con un perímetro cargado o **dibujado en el mapa** (polígono o rectángulo, Leaflet.draw): el mapa

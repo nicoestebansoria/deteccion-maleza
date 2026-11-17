@@ -19,7 +19,7 @@ from pathlib import Path
 import torch  # noqa: F401
 import rasterio
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QButtonGroup,
@@ -41,6 +41,7 @@ from maleza.tiles import TileServer
 from maleza.train import launch_training, run_status
 
 RUNS_REFRESH_MS = 30_000     # refresco del estado de los entrenamientos
+LOGO_PATH = Path(__file__).parent / "assets" / "logo.svg"  # ícono de la ventana y de la barra superior
 
 # ---------- tema (REDISENO_UI.md, paso 1: tokens + QSS + QPalette) ----------
 #
@@ -602,6 +603,7 @@ class MainWindow(QMainWindow):
         self.cfg, self.config_path = cfg, str(config_path)
         self._wheel_filter = NoWheelOnValues(self)  # la rueda nunca cambia valores (ver la clase)
         QApplication.instance().installEventFilter(self._wheel_filter)
+        self.setWindowIcon(QIcon(str(LOGO_PATH)))
         self.theme_key = cfg.get("ui", {}).get("tema") if cfg.get("ui", {}).get("tema") in THEMES else DEFAULT_THEME
         self.theme = THEMES[self.theme_key]
         self.tmp = tempfile.TemporaryDirectory(prefix="maleza_", ignore_cleanup_errors=True)
@@ -663,6 +665,9 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(44)
         hl = QHBoxLayout(header)
         hl.setContentsMargins(16, 0, 16, 0)
+        logo = QLabel()
+        logo.setPixmap(QIcon(str(LOGO_PATH)).pixmap(36, 36))
+        hl.addWidget(logo)
         title = QLabel("Detección de malezas")
         title.setStyleSheet("font-weight: 700; font-size: 11pt;")
         hl.addWidget(title)
@@ -1928,7 +1933,16 @@ class MainWindow(QMainWindow):
 
 
 def main(cfg, config_path):
+    if sys.platform == "win32":
+        # Sin esto, Windows agrupa la ventana bajo python(w).exe y la barra de tareas muestra el ícono de
+        # Python en vez del logo de la app.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("deteccion-maleza.app")
+        except Exception:
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(LOGO_PATH)))
     app.setOrganizationName("deteccion-maleza")  # para que QSettings (modo Básico/Avanzado) tenga una ruta fija
     app.setApplicationName("Detección de malezas")
     app.setStyle("Fusion")
