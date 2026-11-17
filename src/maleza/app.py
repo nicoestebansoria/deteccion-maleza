@@ -459,6 +459,7 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg, config_path):
         super().__init__()
         self.cfg, self.config_path = cfg, str(config_path)
+        self.theme = THEMES.get(cfg.get("ui", {}).get("tema"), THEMES[DEFAULT_THEME])
         self.tmp = tempfile.TemporaryDirectory(prefix="maleza_", ignore_cleanup_errors=True)
         self._tasks = set()
         self.models = {}
@@ -505,8 +506,7 @@ class MainWindow(QMainWindow):
         self.view.setPage(page)
         # el mapa es un .html local que carga Leaflet y el satélite de internet
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        self.view.setHtml("<body style='font-family:sans-serif;color:#777;padding:2em'>"
-                          "Elegí un ortomosaico para ver el mapa.</body>")
+        self.view.setHtml(self._map_placeholder("Elegí un ortomosaico para ver el mapa."))
 
         split = QSplitter()
         split.addWidget(tabs)
@@ -518,6 +518,13 @@ class MainWindow(QMainWindow):
         self._load_lists()
 
     # ---------- armado de la UI ----------
+
+    def _map_placeholder(self, text):
+        """HTML del mapa mientras no hay nada que mostrar (sin orto, reproyectando, preparando la vista).
+        Con los colores del tema: antes era gris sobre blanco, no se notaba al cambiar de tema."""
+        t = self.theme
+        return (f"<body style='font-family:sans-serif;color:{t['text2']};background:{t['bg']};padding:2em'>"
+               f"{text}</body>")
 
     @staticmethod
     def _scroll(widget):
@@ -910,8 +917,7 @@ class MainWindow(QMainWindow):
         self.clip_progress.setValue(0)
         self.clip_progress.setFormat("Reproyectando el ortomosaico a UTM… %p%")
         self.clip_progress.show()
-        self.view.setHtml("<body style='font-family:sans-serif;color:#777;padding:2em'>"
-                          "Reproyectando el ortomosaico a UTM…</body>")
+        self.view.setHtml(self._map_placeholder("Reproyectando el ortomosaico a UTM…"))
 
         def job(emit):
             if not is_fresh(out, selected):
@@ -1178,8 +1184,7 @@ class MainWindow(QMainWindow):
         if path in self.previews:
             self.render_map()
             return
-        self.view.setHtml("<body style='font-family:sans-serif;color:#777;padding:2em'>"
-                          "Preparando la vista del ortomosaico…</body>")
+        self.view.setHtml(self._map_placeholder("Preparando la vista del ortomosaico…"))
 
         def job(_):
             # embebida como data URI: el visor no carga imágenes file:// desde la página del mapa
