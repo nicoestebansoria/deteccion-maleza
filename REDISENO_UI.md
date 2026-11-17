@@ -212,6 +212,10 @@ menú «Capas» a la derecha de la barra.
 
 ## 4. Colores de las capas en el mapa
 
+**Decisión (2026-11-16, paso 7): no se cambia.** El usuario pidió terminar los pasos que quedaban del
+rediseño dejando rojo/naranja como están. Esta sección queda como referencia de la propuesta que se
+evaluó y no se adoptó, por si se retoma más adelante.
+
 Hoy: rojo = detectado por el modelo, naranja = verde sin detección. Rojo/naranja se confunden con protanopia,
 y el contorno rojo sobre vegetación verde es el par rojo-verde. Buscar dónde se definen en `mapa.py`.
 
@@ -221,10 +225,8 @@ Propuesta (paleta Okabe-Ito), **a validar sobre el orto real**:
 - La diferencia de trazo (continuo/punteado) es obligatoria: no depender solo del color.
 - Actualizar la leyenda de la app con los mismos colores y nombrando el trazo.
 - Dejar los colores como constantes en `mapa.py` (o en `THEMES`) para poder volver atrás.
-- **Pendiente de decidir en este paso:** la franja de color de las secciones de Ajustes (`section()` en
-  `app.py`, agregada el 2026-11-16, rojo/naranja) hoy imita los colores actuales del mapa. Si este paso
-  los cambia a púrpura/azul, decidir si la franja de `section()` los sigue (para que seccion y mapa
-  concuerden) o se deja como está.
+- La franja de color de las secciones de Ajustes (`section()` en `app.py`) imita los colores del mapa;
+  como el mapa no cambió, tampoco hizo falta decidir nada ahí.
 
 Validación: captura del mapa en zoom 18 y 21 sobre `viscon-rgb-orthophoto-recortado.tif`, revisada con un
 simulador de daltonismo (protan, deutan, tritan). Si el púrpura se pierde sobre suelo desnudo, subir la opacidad
@@ -282,24 +284,57 @@ del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo
    "Hay cambios sin aplicar" sin duplicarlo. setEnabled no cambió.
    Probado reconstruyendo la ventana chica a propósito (para forzar scroll): el pie queda fijo con el
    contenido scrolleado hasta "5. Resultado".
-6. Barra de resultados sobre el mapa.
-7. Colores de capas en `mapa.py` + leyenda.
-8. Selector de tema (grafito / gris / claro).
+6. ✅ (2026-11-16) Barra de resultados sobre el mapa (`_build_results_bar`). Hermana de `self.view` en un
+   panel derecho nuevo (antes `self.view` iba solo en el splitter), no superpuesta — como se decidió en
+   la sección 0. Reemplaza al QGroupBox "5. Resultado": mismos `self.cards`/`self.status`/`self.c_boxes`
+   y misma API (`Card.set`, etc.), self.results_bar.setEnabled(...) en vez de self.result_box. Etiquetas
+   acortadas ("Lote", "Con malezas", "Sin malezas", "A aplicar") y la última con fondo/texto en acento
+   (`Card(..., accent=True)`, reemplaza el borde izquierdo de 6 px). La leyenda y "Cajas del modelo" se
+   movieron a la misma barra (no a un menú aparte, para no agregar un popup nuevo).
+   Se probó "dígitos de ancho fijo" (OpenType `tnum`) para los números y se sacó: en el panel completo
+   (no en una card aislada) el punto decimal dejaba de verse ("22 31 ha" en vez de "22.31 ha"), aunque
+   el texto interno seguía bien — se confirmó agarrando el QLabel solo. No vale el riesgo de leer mal un
+   número por una mejora cosmética menor; se dejó la fuente normal más `TextSelectableByMouse`.
+   Probado reconstruyendo la ventana sin la app real: sin datos, con datos simulados y habilitado/
+   deshabilitado.
+7. ✅ (2026-11-16) Colores de capas en `mapa.py`: **sin cambios, a pedido del usuario** (rojo/naranja se
+   quedan como están; no se adoptó la paleta Okabe-Ito ni el trazo punteado que proponía este doc). No
+   se tocó `mapa.py` ni las franjas rojo/naranja de `section()` en Ajustes.
+8. ✅ (2026-11-16) Selector de tema (`self.theme_combo`, en la barra superior: grafito / gris / claro).
+   Cambia en caliente (`_set_theme`: regenera QSS + QPalette sobre la QApplication, sin reabrir la app)
+   y guarda la elección en `config.yaml` (`_save_tema`): reemplaza solo el valor de `ui.tema` con una
+   regex, no reescribe el archivo entero con pyyaml (perdería todos los comentarios). Si no hay orto
+   cargado, también refresca el placeholder del mapa con el tema nuevo.
+   Probado con un config.yaml de prueba (no el real): los tres temas cambian la ventana completa en
+   vivo, y después del cambio el archivo de prueba solo difiere del original en el valor de `tema:` —
+   el resto, comentarios incluidos, quedó idéntico.
 
 Un commit por paso en `dev`. No mergear a `prod`.
 
 ## 6. Criterios de aceptación
 
+Estado al cerrar los 8 pasos (2026-11-16). Lo marcado como hecho se probó reconstruyendo la ventana sin
+la app real (capturas, QTest) y mirando la app real abierta para los pasos 1 a 5; **nadie corrió todavía
+un detect → aplicar → generar prescripción → exportar de punta a punta en la app real** con estos
+cambios, así que el primer ítem queda pendiente de esa prueba.
+
 - [ ] El flujo completo funciona igual que antes: abrir orto → recorte dibujado y por perímetro → detectar →
       mover sliders → aplicar → generar prescripción → exportar. Mismos resultados numéricos que antes del cambio
-      con los mismos ajustes.
-- [ ] Ningún hex suelto fuera de `THEMES` (y las constantes de capas del mapa).
-- [ ] Popups de combos, tabla de dosis, scrollbars, tooltips y QMessageBox respetan el tema.
-- [ ] Los sliders ocultos en Básico conservan su valor y se aplican.
-- [ ] Varias secciones pueden estar abiertas a la vez; los badges reflejan el estado real.
-- [ ] Teclado: Tab recorre los headers de sección y los controles; Enter/Espacio pliega y despliega.
-- [ ] Las capas del mapa se distinguen por trazo además de por color.
-- [ ] `outputs/app.log` sin errores nuevos al abrir con `abrir_app.bat`.
+      con los mismos ajustes. **Sin probar de punta a punta en la app real; no se tocó la lógica, solo la UI.**
+- [x] Ningún hex suelto fuera de `THEMES` (y las constantes de capas del mapa): las únicas excepciones son
+      los dos `section("...", "#ff2d2d"/"#ff8c00", ...)` de Ajustes, que a propósito repiten los colores
+      de `mapa.py` (de antes del rediseño, sin tocar por el paso 7).
+- [x] Popups de combos, tabla de dosis, scrollbars, tooltips y QMessageBox respetan el tema: probado en los
+      tres temas (grafito/gris/claro) con capturas y QPalette aplicada a nivel QApplication.
+- [x] Los sliders ocultos en Básico conservan su valor y se aplican (confirmado con pruebas).
+- [x] Varias secciones pueden estar abiertas a la vez; los badges reflejan el estado real.
+- [x] Teclado: Tab recorre los headers de sección y los controles; Enter/Espacio pliega y despliega
+      (probado con QTest en el encabezado de Section).
+- [x] Las capas del mapa se distinguen por trazo además de por color: **no aplica** — el paso 7 no cambió
+      los colores de las capas (decisión del usuario), siguen siendo solo color (rojo/naranja).
+- [ ] `outputs/app.log` sin errores nuevos al abrir con `abrir_app.bat`: se abrió con `python -m maleza app`
+      (consola visible, no el .bat) en los pasos 1 a 5 y no tiró errores; no se repitió para 6-8 ni se
+      revisó específicamente `outputs/app.log`.
 
 ## 7. Fuentes del criterio de diseño
 

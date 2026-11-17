@@ -7,7 +7,8 @@
 
 ui:
   tema: grafito  # grafito (gris muy oscuro, acento azul, predeterminado) | gris | claro. REDISENO_UI.md.
-                 # Sin selector en la app todavía (paso 8 del rediseño): se lee una sola vez al abrir.
+                 # Se puede cambiar desde la barra superior de la app (selector "Tema"); al cambiarlo
+                 # ahí, la app reescribe este valor sola (no toca el resto del archivo).
 
 paths:
   tiles_dir: data/tiles

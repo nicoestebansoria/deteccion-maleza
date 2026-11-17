@@ -14,25 +14,33 @@ que controla una salida `<lote>_<monitor>` contra su perfil), `calibrar` (script
 `calibracion.csv`), `revisar-orto-nuevo` (pipeline de la app sin UI + recortes para revisar a ojo), `reentrenar` y
 `actualizar-contexto`.
 
-**Rediseño de la interfaz en curso (2026-11-16):** spec completo en [REDISENO_UI.md](REDISENO_UI.md) (tema
-oscuro + panel por pasos, 8 pasos, un commit por paso en `dev`). Pasos hechos:
+**Rediseño de la interfaz (2026-11-16), completo:** spec en [REDISENO_UI.md](REDISENO_UI.md) (tema oscuro +
+panel por pasos), 8 pasos, un commit por paso en `dev`. Resumen:
 1. Tokens + QSS + QPalette; tema **grafito con acento azul `#7AA2F7`**, elegido por el usuario entre varias
-   opciones con contraste WCAG verificado (sección 0 del doc). Probado abriendo la app real: encontró el
-   placeholder del mapa sin temar (ya corregido).
-2. Barra superior (con solo el nombre de la app: pestañas, modelo y tema siguen ocultos/pendientes, ver
-   abajo) y el encabezado del orto en una sola línea.
+   opciones con contraste WCAG verificado (sección 0 del doc).
+2. Barra superior (con solo el nombre de la app: pestañas y modelo siguen ocultos, sin relación con el
+   rediseño) y el encabezado del orto en una sola línea.
 3. Secciones plegables (`Section` en app.py): los 4 grupos numerados del panel izquierdo (Área de
    trabajo, Detección, Ajustes de polígonos, Prescripción) con círculo de estado, badge de texto y
    flecha; varias pueden estar abiertas a la vez. Se abren/pliegan solas al abrir un orto y al terminar
-   de detectar. "5. Resultado" sigue como estaba (lo cambia el paso 6).
+   de detectar.
 4. Básico/Avanzado en Ajustes: control segmentado arriba de la sección que solo esconde ExG y el borde
    (reemplaza al "Avanzado" plegable de ayer). El agrupamiento rojo/naranja sigue visible en los dos
    modos, a pedido del usuario. Modo recordado con QSettings (no en config.yaml).
 5. Pie fijo con "Aplicar ajustes" y "Hay cambios sin aplicar": queda fuera del scroll del panel, siempre
    visible. El botón ya no cambia de texto al haber cambios (lo avisa el nuevo texto de al lado).
+6. Barra de resultados (`self.cards`/`self.status`/`self.c_boxes`) arriba del mapa, hermana de
+   `self.view` (no superpuesta), en vez del QGroupBox "5. Resultado". Etiquetas más cortas y "A aplicar"
+   resaltada con el acento. Se probaron números con dígitos de ancho fijo (OpenType `tnum`) y se
+   sacaron: en el panel completo el punto decimal dejaba de verse.
+7. Colores de capas del mapa: **sin cambios**, a pedido del usuario (quedan rojo/naranja; no se adoptó
+   la paleta Okabe-Ito que proponía el doc).
+8. Selector de tema (grafito/gris/claro) en la barra superior, cambia en caliente y guarda la elección
+   en `config.yaml` (reemplaza solo el valor de `ui.tema`, sin tocar los comentarios del archivo).
 
-Quedan los pasos 6 a 8 (barra de resultados, colores de
-capas del mapa, selector de tema).
+**Pendiente real:** nadie corrió todavía un detect → aplicar → generar prescripción → exportar de punta a
+punta en la app real con estos 8 pasos aplicados (si se tocó la lógica, fue solo para quitar un texto
+duplicado en apply_btn; nada del pipeline). Antes de dar el rediseño por cerrado, probarlo así.
 
 ## Entorno
 

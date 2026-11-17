@@ -7,6 +7,7 @@ import base64
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -22,7 +23,7 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
-                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
@@ -197,16 +198,18 @@ QScrollBar::handle {{background: {t['control']}; border-radius: 4px; min-height:
 QScrollBar::handle:hover {{background: {t['text2']};}}
 QScrollBar::add-line, QScrollBar::sub-line {{height: 0; width: 0; border: none; background: none;}}
 
-QFrame#card {{border: 1px solid {t['elevated']}; border-left: 6px solid {t['accent']}; border-radius: 6px;
-             background: {t['panel']};}}
+QFrame#card {{border: 1px solid {t['elevated']}; border-radius: 8px; background: {t['panel']};}}
+QFrame#card[accent="true"] {{background: {_rgba(t['accent'], 35)}; border-color: {t['accent']};}}
 QLabel#cardLbl {{color: {t['text2']}; font-size: 9pt;}}
 QLabel#cardVal {{font-size: 16pt;}}
+QFrame#card[accent="true"] QLabel#cardLbl, QFrame#card[accent="true"] QLabel#cardVal {{color: {t['accent']};}}
 QLabel#warn {{color: {t['warn']};}}
 QLabel#error {{color: {t['error']};}}
 QLabel#hint {{color: {t['text2']};}}
 QFrame#section {{margin: 3px 0;}}
 QWidget#appHeader {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
 QWidget#panelFooter {{background: {t['panel']}; border-top: 1px solid {t['elevated']};}}
+QWidget#resultsBar {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
 
 QWidget#sectionCard {{background: {t['panel']}; border: 1px solid {t['elevated']}; border-radius: 8px;
                      margin-bottom: 8px;}}
@@ -300,13 +303,19 @@ class FloatSlider(QWidget):
 
 
 class Card(QFrame):
-    def __init__(self, label, tip=""):
+    """Tarjeta de la barra de resultados (REDISENO_UI.md 3.6). accent=True: la de "A aplicar", con fondo
+    y texto en el color del tema en vez del borde izquierdo de 6 px de antes del rediseño."""
+
+    def __init__(self, label, tip="", accent=False):
         super().__init__()
         self.setObjectName("card")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty("accent", accent)
         self.setToolTip(tip)
         lbl, self.val = QLabel(label), QLabel("—")
         lbl.setObjectName("cardLbl")
         self.val.setObjectName("cardVal")
+        self.val.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 6, 10, 6)
         lay.addWidget(lbl)
@@ -569,7 +578,8 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg, config_path):
         super().__init__()
         self.cfg, self.config_path = cfg, str(config_path)
-        self.theme = THEMES.get(cfg.get("ui", {}).get("tema"), THEMES[DEFAULT_THEME])
+        self.theme_key = cfg.get("ui", {}).get("tema") if cfg.get("ui", {}).get("tema") in THEMES else DEFAULT_THEME
+        self.theme = THEMES[self.theme_key]
         self.tmp = tempfile.TemporaryDirectory(prefix="maleza_", ignore_cleanup_errors=True)
         self._tasks = set()
         self.models = {}
@@ -599,6 +609,9 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("Detección de malezas en ortomosaicos")
         self.resize(1500, 920)
+
+        # Antes que _build_detection_panel: su _set_result_enabled(False) ya necesita self.results_bar.
+        self.results_bar = self._build_results_bar()
 
         tabs = QTabWidget()
         detection_tab = QWidget()
@@ -630,9 +643,15 @@ class MainWindow(QMainWindow):
         title.setStyleSheet("font-weight: 700; font-size: 11pt;")
         hl.addWidget(title)
         hl.addStretch(1)
-        # Lugar para pestañas / selector de modelo / selector de tema (REDISENO_UI.md paso 2), vacío por
-        # ahora: pestañas y modelo están ocultos a pedido del usuario (sin relación con el rediseño) y
-        # el selector de tema es el paso 8.
+        # Lugar para pestañas / selector de modelo (REDISENO_UI.md paso 2), vacío por ahora: están
+        # ocultos a pedido del usuario, sin relación con el rediseño.
+        hl.addWidget(label("Tema:", "hint"))
+        self.theme_combo = QComboBox()
+        for key, nombre in (("grafito", "Grafito"), ("gris", "Gris"), ("claro", "Claro")):
+            self.theme_combo.addItem(nombre, key)
+        self.theme_combo.setCurrentIndex(self.theme_combo.findData(self.theme_key))
+        self.theme_combo.currentIndexChanged.connect(lambda i: self._set_theme(self.theme_combo.itemData(i)))
+        hl.addWidget(self.theme_combo)
 
         self.view = QWebEngineView()
         page = MapPage(self.view)
@@ -643,9 +662,18 @@ class MainWindow(QMainWindow):
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self.view.setHtml(self._map_placeholder("Elegí un ortomosaico para ver el mapa."))
 
+        # La barra de resultados va arriba del mapa, hermana de self.view (REDISENO_UI.md 3.6: no
+        # superpuesta, para no depender de reposicionarla a mano sobre el QWebEngineView).
+        right_pane = QWidget()
+        right_lay = QVBoxLayout(right_pane)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+        right_lay.addWidget(self.results_bar)
+        right_lay.addWidget(self.view, 1)
+
         split = QSplitter()
         split.addWidget(tabs)
-        split.addWidget(self.view)
+        split.addWidget(right_pane)
         split.setStretchFactor(1, 1)
         split.setSizes([420, 1080])
 
@@ -668,6 +696,33 @@ class MainWindow(QMainWindow):
         return (f"<body style='font-family:sans-serif;color:{t['text2']};background:{t['bg']};padding:2em'>"
                f"{text}</body>")
 
+    def _set_theme(self, key):
+        """Selector de tema (REDISENO_UI.md paso 8): cambia en caliente, sin reabrir la app. Los colores
+        de las capas del mapa y las franjas rojo/naranja de Ajustes no dependen del tema (son hex fijos,
+        a propósito: ver REDISENO_UI.md paso 7), así que no hace falta tocarlos."""
+        if key not in THEMES or key == self.theme_key:
+            return
+        self.theme_key, self.theme = key, THEMES[key]
+        app = QApplication.instance()
+        app.setPalette(build_palette(self.theme))
+        app.setStyleSheet(build_qss(self.theme))
+        if not self.ortho():  # sin orto, el mapa muestra el placeholder: refrescarlo con el tema nuevo
+            self.view.setHtml(self._map_placeholder("Elegí un ortomosaico para ver el mapa."))
+        self._save_tema(key)
+
+    def _save_tema(self, key):
+        """Guarda ui.tema en config.yaml. No usa pyyaml para escribir: pisaría todos los comentarios del
+        archivo. Solo reemplaza el valor de esa clave con una regex; si falla, sigue andando en esta
+        sesión nomás (es una preferencia de interfaz, no algo que rompa la app)."""
+        path = Path(self.config_path)
+        try:
+            text = path.read_text(encoding="utf-8")
+            new_text = re.sub(r"(?m)^(\s*tema:\s*)\S+", lambda m: m.group(1) + key, text, count=1)
+            if new_text != text:
+                path.write_text(new_text, encoding="utf-8")
+        except OSError:
+            pass
+
     @staticmethod
     def _scroll(widget):
         area = QScrollArea()
@@ -689,6 +744,34 @@ class MainWindow(QMainWindow):
         fl.addWidget(self.apply_warn, 1)
         fl.addWidget(self.apply_btn)
         return footer
+
+    def _build_results_bar(self):
+        """Barra de resultados (REDISENO_UI.md 3.6): hermana de self.view en el panel derecho, no
+        superpuesta al mapa. Reemplaza al QGroupBox "5. Resultado" de antes del rediseño; mismos
+        self.cards/self.status/self.c_boxes y misma API (Card.set, etc.), solo cambia dónde viven."""
+        bar = QWidget()
+        bar.setObjectName("resultsBar")
+        bar.setAttribute(Qt.WA_StyledBackground, True)
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(16, 10, 16, 10)
+        outer.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.cards = {"total": Card("Lote"), "weed": Card("Con malezas"),
+                      "clean": Card("Sin malezas"), "pct": Card("A aplicar", accent=True)}
+        for c in self.cards.values():
+            row.addWidget(c)
+        row.addStretch(1)
+        row.addWidget(label("Rojo: detectado por el modelo · Naranja: verde sin detección", "hint"))
+        self.c_boxes = QCheckBox("Cajas del modelo")
+        self.c_boxes.toggled.connect(lambda *_: self.render_map())
+        row.addWidget(self.c_boxes)
+        outer.addLayout(row)
+
+        self.status = label("", "hint")
+        outer.addWidget(self.status)
+        return bar
 
     def _build_detection_panel(self):
         panel = QWidget()
@@ -958,22 +1041,9 @@ class MainWindow(QMainWindow):
         self.rx_export_btn.setEnabled(False)
         bl.addWidget(self.rx_export_btn)
         lay.addWidget(box)
-
-        self.result_box = box = QGroupBox("5. Resultado")
-        bl = QVBoxLayout(box)
-        grid = QGridLayout()
-        self.cards = {"total": Card("Hectáreas totales"), "weed": Card("Hectáreas con malezas"),
-                      "clean": Card("Hectáreas sin malezas"), "pct": Card("Porcentaje del lote a aplicar")}
-        for i, c in enumerate(self.cards.values()):
-            grid.addWidget(c, i // 2, i % 2)
-        bl.addLayout(grid)
-        self.status = label("", "hint")
-        bl.addWidget(self.status)
-        bl.addWidget(label("Rojo: detectado por el modelo · Naranja: verde sin detección", "hint"))
-        self.c_boxes = QCheckBox("Mostrar cajas del modelo en el mapa")
-        bl.addWidget(self.c_boxes)
-        lay.addWidget(box)
         lay.addStretch(1)
+        # self.cards/self.status/self.c_boxes ya no viven acá: "5. Resultado" lo reemplaza la barra de
+        # resultados sobre el mapa (REDISENO_UI.md 3.6, _build_results_bar, armada en __init__).
 
         self.weights_combo.currentIndexChanged.connect(self.on_selection_changed)
         self.ortho_combo.currentIndexChanged.connect(self.on_selection_changed)
@@ -992,7 +1062,6 @@ class MainWindow(QMainWindow):
         self.apply_btn.clicked.connect(self.apply_settings)
         self.c_orphans.toggled.connect(self.s_orphan_area.setEnabled)
         self.c_orphans.toggled.connect(self.s_orphan_peak.setEnabled)
-        self.c_boxes.toggled.connect(lambda *_: self.render_map())
         for s in (self.s_buffer, self.s_section, self.s_speed, self.s_delay):
             s.valueChanged.connect(self._rx_changed)
         for s in (self.s_section, self.s_speed, self.s_delay):
@@ -1037,7 +1106,7 @@ class MainWindow(QMainWindow):
     def _set_result_enabled(self, on):
         self.settings_box.setEnabled(on)
         self.rx_box.setEnabled(on)
-        self.result_box.setEnabled(on)
+        self.results_bar.setEnabled(on)
         if not on:
             for c in self.cards.values():
                 c.set("—")
