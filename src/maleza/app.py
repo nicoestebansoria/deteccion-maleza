@@ -17,7 +17,7 @@ from pathlib import Path
 # torch antes que Qt: en Windows, si Qt carga primero sus DLLs, torch puede fallar al inicializarse
 import torch  # noqa: F401
 import rasterio
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -218,6 +218,12 @@ QLabel#sectionDot[done="true"] {{background: {t['accent']}; color: {t['on_accent
 QLabel#sectionBadge {{color: {t['text2']}; font-size: 9pt;}}
 QLabel#sectionBadge[warn="true"] {{color: {t['warn']}; background: {_rgba(t['warn'], 40)};
                                    padding: 2px 8px; border-radius: 10px;}}
+
+QWidget#segGroup {{background: {t['elevated']}; border-radius: 8px;}}
+QPushButton#segBtn {{background: transparent; color: {t['text2']}; border: none; border-radius: 6px;
+                     padding: 6px 10px;}}
+QPushButton#segBtn:checked {{background: {t['panel']}; color: {t['text']}; font-weight: 600;}}
+QPushButton#segBtn:hover:!checked {{color: {t['text']};}}
 """
 
 
@@ -334,34 +340,6 @@ def section(title, color=None, header=None):
     return frame, lay
 
 
-class Collapsible(QWidget):
-    """Sección plegable (colapsada por defecto) para ajustes que casi no se tocan."""
-
-    def __init__(self, title):
-        super().__init__()
-        self._title = title
-        self.toggle = QPushButton(f"▸ {title}")
-        self.toggle.setCheckable(True)
-        self.toggle.setFlat(True)
-        self.toggle.setStyleSheet("text-align: left;")
-        self.content = QWidget()
-        self.content.setVisible(False)
-        self.content_lay = QVBoxLayout(self.content)
-        self.content_lay.setContentsMargins(14, 0, 0, 0)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 2, 0, 2)
-        lay.addWidget(self.toggle)
-        lay.addWidget(self.content)
-        self.toggle.toggled.connect(self._on_toggled)
-
-    def _on_toggled(self, on):
-        self.content.setVisible(on)
-        self.toggle.setText(f"{'▾' if on else '▸'} {self._title}")
-
-    def addWidget(self, w):
-        self.content_lay.addWidget(w)
-
-
 class _ClickableWidget(QWidget):
     """Encabezado de Section: responde a click y, para que Tab/Enter/Espacio funcionen igual que en un
     botón (REDISENO_UI.md, criterios de aceptación), a teclado."""
@@ -387,10 +365,9 @@ class _ClickableWidget(QWidget):
 class Section(QWidget):
     """Sección plegable del panel izquierdo (REDISENO_UI.md 3.2), reemplaza los QGroupBox numerados.
 
-    A diferencia de Collapsible, varias Section pueden estar abiertas a la vez: el estado de cada una es
-    independiente (no es un acordeón exclusivo). addWidget/addLayout agregan al cuerpo, así que migrar un
-    QGroupBox alcanza con cambiar cómo se crea la sección: el resto del código que le agrega widgets no
-    cambia.
+    Varias Section pueden estar abiertas a la vez: el estado de cada una es independiente (no es un
+    acordeón exclusivo). addWidget/addLayout agregan al cuerpo, así que migrar un QGroupBox alcanza con
+    cambiar cómo se crea la sección: el resto del código que le agrega widgets no cambia.
     """
     toggled = Signal(bool)
 
@@ -776,6 +753,29 @@ class MainWindow(QMainWindow):
         pc = self.cfg["polygonize"]
         self.settings_box = box = Section(3, "Ajustes de polígonos")
         bl = box.body_layout
+
+        mode_row = QWidget()
+        mode_row.setObjectName("segGroup")
+        mode_row.setAttribute(Qt.WA_StyledBackground, True)
+        mode_lay = QHBoxLayout(mode_row)
+        mode_lay.setContentsMargins(3, 3, 3, 3)
+        mode_lay.setSpacing(0)
+        self.btn_basico = QPushButton("Básico")
+        self.btn_avanzado = QPushButton("Avanzado")
+        self.btn_avanzado.setToolTip("Umbral de verde (ExG) y el recorte del borde: casi no se tocan.")
+        for b in (self.btn_basico, self.btn_avanzado):
+            b.setCheckable(True)
+            b.setObjectName("segBtn")
+            mode_lay.addWidget(b, 1)
+        self.ajustes_modo_group = QButtonGroup(self)
+        self.ajustes_modo_group.setExclusive(True)
+        for b in (self.btn_basico, self.btn_avanzado):
+            self.ajustes_modo_group.addButton(b)
+        bl.addWidget(mode_row)
+        self.adv_note = label("", "hint")
+        self.adv_note.hide()
+        bl.addWidget(self.adv_note)
+
         self.s_area = FloatSlider("Área mínima de mancha (m²)", 0.02, 1.0, 0.02, pc.get("green_min_area_m2", 0.1),
                                   "Piso general: manchas más chicas se ignoran, tengan o no detección.")
         bl.addWidget(self.s_area)
@@ -816,10 +816,22 @@ class MainWindow(QMainWindow):
                                     pc.get("border_exclude_m", 0.0),
                                     "Recorta los polígonos a esta distancia del borde del orto: alambrado, banquina y "
                                     "cultivo vecino son verde real pero no maleza del lote. 0 = sin recorte.")
-        adv = Collapsible("Avanzado")
-        adv.addWidget(self.s_exg)
-        adv.addWidget(self.s_border)
-        bl.addWidget(adv)
+        self._adv_defaults = {self.s_exg: pc["exg_threshold"], self.s_border: pc.get("border_exclude_m", 0.0)}
+        self.adv_block = QWidget()
+        adv_lay = QVBoxLayout(self.adv_block)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(10)
+        adv_lay.addWidget(self.s_exg)
+        adv_lay.addWidget(self.s_border)
+        bl.addWidget(self.adv_block)
+
+        modo_guardado = QSettings().value("ajustes_modo", "basico")
+        (self.btn_avanzado if modo_guardado == "avanzado" else self.btn_basico).setChecked(True)
+        self.adv_block.setVisible(modo_guardado == "avanzado")
+        self.btn_avanzado.toggled.connect(self._set_ajustes_modo)
+        for s in (self.s_exg, self.s_border):
+            s.valueChanged.connect(self._update_advanced_note)
+        self._update_advanced_note()
 
         # los sliders no recalculan solos: se ajustan todos y se aplica con el botón
         self.apply_btn = QPushButton("Aplicar ajustes")
@@ -1436,6 +1448,23 @@ class MainWindow(QMainWindow):
 
     # ---------- 3. polígonos ----------
 
+    def _set_ajustes_modo(self, avanzado):
+        """Básico/Avanzado (REDISENO_UI.md 3.3): solo decide si se ven el umbral ExG y el recorte del
+        borde. El agrupamiento por color (modelo/sin detección) queda igual en los dos modos, a pedido
+        del usuario (2026-11-16): no es lo que este control esconde."""
+        self.adv_block.setVisible(avanzado)
+        self._update_advanced_note()
+        QSettings().setValue("ajustes_modo", "avanzado" if avanzado else "basico")
+
+    def _update_advanced_note(self, *_):
+        mods = sum(1 for s, default in self._adv_defaults.items() if abs(s.value() - default) > 1e-9)
+        if mods and not self.btn_avanzado.isChecked():
+            plural = "s" if mods != 1 else ""
+            self.adv_note.setText(f"{mods} ajuste{plural} avanzado{plural} modificado{plural}")
+            self.adv_note.show()
+        else:
+            self.adv_note.hide()
+
     def _settings_changed(self, *_):
         if self.det:
             self.apply_btn.setEnabled(True)
@@ -1778,6 +1807,7 @@ class MainWindow(QMainWindow):
 
 def main(cfg, config_path):
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setOrganizationName("deteccion-maleza")  # para que QSettings (modo Básico/Avanzado) tenga una ruta fija
     app.setApplicationName("Detección de malezas")
     app.setStyle("Fusion")
     tema = THEMES.get(cfg.get("ui", {}).get("tema"), THEMES[DEFAULT_THEME])

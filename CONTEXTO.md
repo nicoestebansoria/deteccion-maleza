@@ -25,8 +25,11 @@ oscuro + panel por pasos, 8 pasos, un commit por paso en `dev`). Pasos hechos:
    trabajo, Detección, Ajustes de polígonos, Prescripción) con círculo de estado, badge de texto y
    flecha; varias pueden estar abiertas a la vez. Se abren/pliegan solas al abrir un orto y al terminar
    de detectar. "5. Resultado" sigue como estaba (lo cambia el paso 6).
+4. Básico/Avanzado en Ajustes: control segmentado arriba de la sección que solo esconde ExG y el borde
+   (reemplaza al "Avanzado" plegable de ayer). El agrupamiento rojo/naranja sigue visible en los dos
+   modos, a pedido del usuario. Modo recordado con QSettings (no en config.yaml).
 
-Quedan los pasos 4 a 8 (Básico/Avanzado, pie fijo, barra de resultados, colores de
+Quedan los pasos 5 a 8 (pie fijo, barra de resultados, colores de
 capas del mapa, selector de tema).
 
 ## Entorno

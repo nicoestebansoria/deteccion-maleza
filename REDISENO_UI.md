@@ -262,7 +262,16 @@ del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo
    - Probado reconstruyendo la ventana sin la app real: estado inicial, las 4 secciones con datos
      simulados (circulo con tilde + badge), las 4 abiertas a la vez con el contenido (incluidas las
      franjas rojo/naranja de Ajustes, intactas), y el toggle por mouse y por teclado.
-4. Básico/Avanzado en Ajustes.
+4. ✅ (2026-11-16) Básico/Avanzado en Ajustes. Decisión con el usuario (ver 3.3): el agrupamiento por
+   color (rojo/naranja) queda igual, visible en los dos modos; el control segmentado (`btn_basico`,
+   `btn_avanzado`, `QButtonGroup` exclusivo) solo decide si se ven `s_exg` y `s_border` — lo mismo que
+   ocultaba el "Avanzado" plegable de ayer, que se reemplazó por este control. "N ajustes avanzados
+   modificados" (`adv_note`, `_update_advanced_note`) compara contra los valores de `config.yaml` leídos
+   al construir la UI. Modo recordado con `QSettings` (clave `ajustes_modo`; `app.setOrganizationName`
+   agregado para que tenga una ruta fija), no en `config.yaml`: es una preferencia de UI, no una
+   calibración. Ocultar un slider no le resetea el valor (es solo `setVisible`, confirmado con pruebas).
+   Probado reconstruyendo la ventana sin la app real: toggle por click, nota con y sin modificaciones,
+   persistencia entre dos ventanas.
 5. Pie fijo con «Aplicar ajustes».
 6. Barra de resultados sobre el mapa.
 7. Colores de capas en `mapa.py` + leyenda.
