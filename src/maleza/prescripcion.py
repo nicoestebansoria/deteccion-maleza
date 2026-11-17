@@ -19,7 +19,7 @@ import rasterio
 from rasterio.features import rasterize, shapes
 from rasterio.transform import from_origin
 from shapely import make_valid, set_precision
-from shapely.geometry import box, shape
+from shapely.geometry import MultiLineString, Point, box, shape
 from shapely.affinity import rotate
 from shapely.ops import unary_union
 
@@ -173,18 +173,72 @@ def pass_heading(a, b, crs=None):
     return math.degrees(math.atan2(dx, dy)) % 360, math.hypot(dx, dy)
 
 
-def _to_grid(weed, boundary, cell_m, heading_deg=0.0):
-    """Maleza en bloques cuadrados de cell_m: toda celda que toca maleza se aplica entera. Las columnas de la grilla
-    siguen el rumbo de la pasada (heading_deg, grados desde el norte del CRS en sentido horario; 0 = norte-sur)."""
+@dataclass(frozen=True)
+class GridFrame:
+    """Grilla cuadrada sobre el lote, con las columnas siguiendo el rumbo de la pasada. Se arma girando el lote para
+    que la pasada quede vertical (heading grados, desde el norte del CRS, horario; 0 = norte-sur) y alineando la grilla
+    a la esquina noroeste de ese lote girado. La misma grilla sirve para pasar la maleza a bloques (_to_grid) y para
+    editar celdas a mano en la app (cell_at, grid_cell, grid_lines): por eso se arma siempre del lote sin simplificar."""
+    origin: tuple
+    heading: float
+    cell: float
+    x0: float
+    y0: float
+    nx: int
+    ny: int
+
+    def unrotate(self, g):
+        return rotate(g, -self.heading, origin=self.origin) if self.heading % 360 else g
+
+
+def grid_frame(boundary, cell_m, heading_deg=0.0):
     origin = boundary.centroid
-    # se gira todo para que la pasada quede vertical, se arma la grilla alineada a los ejes y se vuelve a girar
-    weed_r, bound_r = (rotate(g, heading_deg, origin=origin) for g in (weed, boundary))
-    minx, miny, maxx, maxy = bound_r.bounds
-    transform = from_origin(minx, maxy, cell_m, cell_m)
-    size = (max(1, math.ceil((maxy - miny) / cell_m)), max(1, math.ceil((maxx - minx) / cell_m)))
-    cells = rasterize(_parts(weed_r), out_shape=size, transform=transform, all_touched=True, dtype="uint8")
+    minx, miny, maxx, maxy = rotate(boundary, heading_deg, origin=origin).bounds
+    return GridFrame((origin.x, origin.y), float(heading_deg), float(cell_m), minx, maxy,
+                     max(1, math.ceil((maxx - minx) / cell_m)), max(1, math.ceil((maxy - miny) / cell_m)))
+
+
+def cell_at(frame, x, y):
+    """(columna, fila) de la celda que contiene el punto (en el CRS del lote), o None si cae fuera de la grilla."""
+    p = rotate(Point(x, y), frame.heading, origin=frame.origin)
+    i, j = math.floor((p.x - frame.x0) / frame.cell), math.floor((frame.y0 - p.y) / frame.cell)
+    return (i, j) if 0 <= i < frame.nx and 0 <= j < frame.ny else None
+
+
+def grid_cell(frame, i, j):
+    c = frame.cell
+    return frame.unrotate(box(frame.x0 + i * c, frame.y0 - (j + 1) * c, frame.x0 + (i + 1) * c, frame.y0 - j * c))
+
+
+def grid_lines(frame, boundary):
+    """Líneas de la grilla recortadas al lote, para dibujarlas en el mapa."""
+    c, x1, y1 = frame.cell, frame.x0 + frame.nx * frame.cell, frame.y0 - frame.ny * frame.cell
+    lines = ([((frame.x0 + i * c, frame.y0), (frame.x0 + i * c, y1)) for i in range(frame.nx + 1)]
+             + [((frame.x0, frame.y0 - j * c), (x1, frame.y0 - j * c)) for j in range(frame.ny + 1)])
+    cut = frame.unrotate(MultiLineString(lines)).intersection(boundary)
+    return unary_union([g for g in getattr(cut, "geoms", [cut]) if g.geom_type in ("LineString", "MultiLineString")])
+
+
+def _to_grid(weed, frame):
+    """Maleza en bloques cuadrados de la grilla `frame`: toda celda que toca maleza se aplica entera."""
+    # se gira la maleza para que la pasada quede vertical, se rasteriza en la grilla alineada a los ejes y se vuelve
+    weed_r = rotate(weed, frame.heading, origin=frame.origin)
+    transform = from_origin(frame.x0, frame.y0, frame.cell, frame.cell)
+    cells = rasterize(_parts(weed_r), out_shape=(frame.ny, frame.nx), transform=transform, all_touched=True,
+                      dtype="uint8")
     grid = unary_union([make_valid(shape(g)) for g, _ in shapes(cells, mask=cells > 0, transform=transform)])
-    return rotate(grid, -heading_deg, origin=origin) if heading_deg % 360 else grid
+    return frame.unrotate(grid)
+
+
+def apply_cell_edits(weed, edits):
+    """Celdas agregadas o sacadas a mano (lista de (polígono, agregar), en orden: la última manda). Van sobre la maleza
+    ya agrandada y pasada a grilla, así una celda sacada no vuelve a aparecer por tocar el borde de otra."""
+    for cell, add in edits:
+        if add:
+            weed = cell if weed is None else weed.union(cell)
+        elif weed is not None:
+            weed = weed.difference(cell)
+    return weed
 
 
 def _split_holes(poly):
@@ -200,10 +254,13 @@ def _split_holes(poly):
     return out
 
 
-def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0, grid_heading=0.0):
+def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0, grid_heading=0.0, edits=(),
+                     weed_rate=None):
     """Zonas y límite como los necesita el monitor. Devuelve (rx, boundary) en el mismo CRS métrico.
     grid_m > 0: la maleza se pasa a bloques cuadrados de ese lado, después de agrandar los manchones chicos, con la
     grilla orientada según grid_heading (rumbo de la pasada en grados desde el norte, horario).
+    edits: celdas agregadas/sacadas a mano en la app (ver apply_cell_edits); weed_rate: dosis de la maleza si
+    la prescripción no traía zona de maleza y las ediciones agregan alguna.
 
     Shapefile: simplificado y una fila por polígono simple; maleza sin anillos si el perfil lo pide. El fondo va solo si
     se pidió y se recalcula como lote - maleza, así las zonas no se pisan ni dejan rendijas después de agrandar y
@@ -212,19 +269,25 @@ def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0, grid_he
     is_shp = monitor.format == "shp"
     weed_rows, bg_rows = rx[rx["zona"] == "maleza"], rx[rx["zona"] == "fondo"]
     weed = unary_union(list(weed_rows.geometry)) if len(weed_rows) else None
+    # la grilla sale del lote sin simplificar: es la misma que muestra la app para editar celdas (desde 2026-11-17;
+    # antes salía del lote simplificado y podía correrse unos centímetros respecto de esa)
+    frame = grid_frame(boundary, grid_m, grid_heading) if grid_m > 0 else None
     if is_shp:
         boundary = _polygonal(make_valid(boundary.simplify(SIMPLIFY_M)))
     if weed is not None:
         if min_patch > 0:
             weed = _grow_small_patches(weed, min_patch)
-        if grid_m > 0:
-            weed = _to_grid(weed, boundary, grid_m, grid_heading)
+        if frame is not None:
+            weed = _to_grid(weed, frame)
+    weed = apply_cell_edits(weed, edits)
+    if weed is not None:
         if is_shp:
             weed = make_valid(weed.simplify(SIMPLIFY_M))
         weed = _polygonal(weed.intersection(boundary))
     zones = []
     if weed is not None and not weed.is_empty:
-        zones.append(("maleza", float(weed_rows["rx"].iloc[0]), weed))
+        rate = float(weed_rows["rx"].iloc[0]) if len(weed_rows) else float(weed_rate or 0.0)
+        zones.append(("maleza", rate, weed))
     if len(bg_rows) and not monitor.as_boundary:
         bg = _polygonal(boundary.difference(weed)) if weed is not None else boundary
         if not bg.is_empty:

@@ -229,6 +229,19 @@ manchones gigantes). Tabla en `outputs/<orto>/calibracion.csv`; detecciones crud
     config: se pierde al cerrar la app o al abrir un orto de otro campo. Esto sí lo pidió el usuario: es la grilla de
     bloques, no la variante de buffer que se descartó. Antes hubo un slider de grados y un botón "lado largo del lote";
     el usuario prefirió la flecha.
+  - La grilla es un `GridFrame` (`grid_frame`: origen en el centroide del lote, rumbo de la pasada, esquina NO del
+    lote girado y sin simplificar). `cell_at`, `grid_cell` y `grid_lines` usan el mismo frame que `_to_grid`, así
+    que la grilla dibujada en el mapa es la misma de la prescripción.
+  - Edición de celdas (2026-11-17, pedido del usuario): botón "Editar celdas en el mapa" en la sección
+    Prescripción, habilitado cuando hay prescripción. Dibuja la grilla (`mapa.GRID_STYLE`) y cada click
+    (`mapa.CELL_PREFIX`, `MainWindow.on_cell_clicked`) cambia la celda: si hoy tiene maleza en más de la mitad se
+    saca, si no se agrega; otro click la vuelve a cambiar. Se marca al instante con `window.malezaMarkCell` (borde
+    blanco = agregada, rayada y oscura = sacada) y la prescripción se regenera 700 ms después del último click
+    (`_edit_timer`). Las ediciones (`self.cell_edits`) se conservan al cambiar buffer, dosis o monitor; se borran
+    al cambiar la detección, con "Borrar ediciones", y se descartan con aviso si cambia el tamaño de celda o la
+    pasada (`_drop_stale_edits`), porque ya no calzan con la grilla. No se guardan en disco. En
+    `adapt_to_monitor`, `apply_cell_edits` va después del buffer y la grilla y antes de simplificar. Mientras se
+    marca la pasada o se dibuja un recorte, los clicks no editan celdas.
   - Shapefile en WGS84 (.prj de ESRI), una fila por polígono, con `RATE` (N 10.2) como único campo. El fondo va
     solo si se marca la casilla. Excepción: Pro 700 / IntelliView III-IV (`as_boundary`) copia el archivo de Avansys
     que funciona cargado como límite: solo maleza, un registro multiparte con huecos, `rx` N 5.4 = 0.

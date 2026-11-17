@@ -2,11 +2,13 @@
 import glob
 import html
 import io
+import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 
 import folium
+import geopandas as gpd
 import numpy as np
 import rasterio
 from branca.element import MacroElement
@@ -29,6 +31,11 @@ LOT_LABEL_STYLE = ("transform:translate(-50%,-50%);width:max-content;background:
 DRAWN_PREFIX = "RECORTE_DIBUJADO:"  # así avisa el mapa a la app, por la consola de JS, del polígono dibujado
 PASS_PREFIX = "PASADA_MARCADA:"  # ídem para la flecha de la pasada: [[latA, lonA], [latB, lonB]], o null si se cancela
 PASS_COLOR = "#ffeb3b"
+CELL_PREFIX = "CELDA_CLICK:"  # click en el mapa con la edición de celdas activa: [lat, lon]
+GRID_STYLE = {"color": "#ffffff", "weight": 0.8, "opacity": 0.45}  # líneas de la grilla de edición
+CELL_ADDED_STYLE = {"color": "#ffffff", "weight": 2.5, "fill": False}  # celda agregada a mano
+CELL_REMOVED_STYLE = {"color": "#ffffff", "weight": 1.5, "dashArray": "4 4", "fillColor": "#000000",
+                      "fillOpacity": 0.45}  # celda sacada a mano: oscurecida, borde punteado
 HINT_STYLE = ("position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:1000;background:rgba(0,0,0,.75);"
               "color:#fff;padding:4px 10px;border-radius:4px;font:13px sans-serif;pointer-events:none")
 
@@ -99,14 +106,37 @@ class _DrawBridge(MacroElement):
                 window._passPick = stop;
             };
             {% if this.pick %}window.malezaPickPass();{% endif %}
+
+            // edición de celdas: cada click avisa a la app, que decide si la celda se agrega o se saca
+            var drawing = false;
+            map.on("draw:drawstart", function () { drawing = true; });
+            map.on("draw:drawstop", function () { drawing = false; });
+            var marks = L.layerGroup().addTo(map);
+            window.malezaMarkCell = function (geom, add) {  // la app marca la celda al instante, antes de regenerar
+                L.geoJSON(geom, {style: add ? {{ this.added_style }} : {{ this.removed_style }},
+                                 interactive: false}).addTo(marks);
+            };
+            {% if this.edit %}
+            var ebox = map.getContainer(), etip = L.DomUtil.create("div", "", ebox);
+            etip.style.cssText = "{{ this.edit_hint_style }}";
+            etip.innerHTML = "Edición de celdas: click en una celda para agregarla o sacarla de la prescripción";
+            ebox.style.cursor = "crosshair";
+            map.on("click", function (e) {
+                if (drawing || window._passPick) return;  // esos clicks son de otra herramienta
+                console.log("{{ this.cell_prefix }}" + JSON.stringify([e.latlng.lat, e.latlng.lng]));
+            });
+            {% endif %}
         })();
     {% endmacro %}""")
 
-    def __init__(self, pick=False):
+    def __init__(self, pick=False, edit=False):
         super().__init__()
         self._name = "DrawBridge"
         self.prefix, self.pass_prefix, self.color, self.hint_style = DRAWN_PREFIX, PASS_PREFIX, PASS_COLOR, HINT_STYLE
         self.pick = pick  # abrir el mapa ya marcando la dirección de la pasada
+        self.edit, self.cell_prefix = edit, CELL_PREFIX  # edición de celdas activa
+        self.edit_hint_style = HINT_STYLE.replace("top:10px", "bottom:28px")  # abajo: arriba va el de la pasada
+        self.added_style, self.removed_style = json.dumps(CELL_ADDED_STYLE), json.dumps(CELL_REMOVED_STYLE)
 
 
 def _read_reduced(path, win, out_w, out_h):
@@ -197,14 +227,17 @@ def available_weights(cfg):
 
 
 def build_map(preview_url, bounds, boxes=None, polys=None, view=None, boxes_visible=False, tiles=None,
-              tiles_min_zoom=18, rx=None, lots=None, pass_line=None, pick_pass=False):
+              tiles_min_zoom=18, rx=None, lots=None, pass_line=None, pick_pass=False, grid=None, cell_edits=(),
+              edit_cells=False):
     """preview_url: URL (o data URI) de la imagen de ortho_preview; bounds: (w, s, e, n) en WGS84.
     view: (lat, lon, zoom) para conservar el encuadre al redibujar; sin view se encuadra el orto.
     tiles: (url XYZ, zoom nativo) de tiles.TileServer: desde tiles_min_zoom el orto se ve a resolución completa.
     rx: GeoDataFrame de prescripción.build_prescription (zonas maleza / fondo).
     lots: GeoDataFrame de lotes para elegir (columnas nombre, elegido): contorno con su nombre, celeste si está elegido.
     pass_line: ((latA, lonA), (latB, lonB)) dirección de la pasada, se dibuja como flecha de A a B.
-    pick_pass: el mapa arranca con la herramienta de marcar la pasada activa."""
+    pick_pass: el mapa arranca con la herramienta de marcar la pasada activa.
+    grid: líneas de la grilla de edición (GeoSeries en cualquier CRS); cell_edits: [(celda, agregada)] (GeoSeries de
+    celdas y lista de bool), las editadas a mano; edit_cells: cada click en el mapa avisa a la app (CELL_PREFIX)."""
     w, s, e, n = bounds
     center, zoom = ([view[0], view[1]], view[2]) if view else ([(s + n) / 2, (w + e) / 2], 17)
     m = folium.Map(location=center, zoom_start=zoom, max_zoom=24, tiles=None)
@@ -271,8 +304,17 @@ def build_map(preview_url, bounds, boxes=None, polys=None, view=None, boxes_visi
                       icon=folium.DivIcon(icon_size=(0, 0), html=_arrow_head(angle))).add_to(group)
         for text, at in (("A", pass_line[0]), ("B", pass_line[1])):
             folium.Marker(at, interactive=False, icon=folium.DivIcon(icon_size=(0, 0), html=_point_label(text))).add_to(group)
+    if grid is not None and not grid.empty:
+        group = folium.FeatureGroup(name="Grilla de edición").add_to(m)
+        folium.GeoJson(grid.to_crs("EPSG:4326"), style_function=lambda f: GRID_STYLE, interactive=False).add_to(group)
+    if cell_edits:
+        cells, added = cell_edits
+        edited = gpd.GeoDataFrame({"agregada": added}, geometry=cells).to_crs("EPSG:4326")
+        folium.GeoJson(edited, name="Celdas editadas", interactive=False,
+                       style_function=lambda f: CELL_ADDED_STYLE if f["properties"]["agregada"]
+                       else CELL_REMOVED_STYLE).add_to(m)
     folium.LayerControl().add_to(m)
-    _DrawBridge(pick_pass).add_to(m)
+    _DrawBridge(pick_pass, edit_cells).add_to(m)
     Draw(show_geometry_on_click=False, edit_options={"edit": False, "remove": False},
          draw_options={"polygon": {"allowIntersection": False, "showArea": False, "shapeOptions": {"color": "#00e5ff"}},
                        "rectangle": {"showArea": False, "shapeOptions": {"color": "#00e5ff"}},

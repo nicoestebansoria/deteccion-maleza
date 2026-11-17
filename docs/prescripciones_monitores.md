@@ -139,6 +139,18 @@ Las columnas quedan paralelas a la pasada, como la grilla "girada según el lote
 geometría de la zona de maleza: la grilla de ISOXML y del TIFF de DJI (`celda_m`) sigue alineada al norte, así que
 los bloques girados se rasterizan a 1 m en esos formatos. Sin probar en máquina.
 
+Cambio a pedido del usuario el 2026-11-17: **edición de celdas a mano** sobre la prescripción generada. Con
+"Editar celdas en el mapa" se dibujan las líneas de la grilla (tamaño de celda del slider, girada según la pasada)
+y cada click en una celda la agrega a la zona de maleza o la saca. Funciona con la grilla prendida o apagada: sin
+grilla, la celda se suma o se resta del contorno del buffer. Las ediciones se aplican en `adapt_to_monitor`
+(`apply_cell_edits`) después del buffer y de la grilla y antes de simplificar y adaptar al monitor, así que el
+resultado pasa por las mismas reglas del perfil (huecos, máximo de polígonos, límite). La dosis de una celda
+agregada es la de la maleza (`weed_rate`). Solo cambia la geometría: no cambia formatos, carpetas ni atributos.
+En el mismo cambio, la grilla se ancla en el lote **sin simplificar** (antes, en el simplificado), para que las
+celdas del mapa coincidan exactamente con las de la prescripción; la grilla puede correrse unos centímetros
+respecto de prescripciones anteriores. Probado solo en la app y con `verificar.py` (Trimble Precision IQ e ISOXML
+genérico, 0 errores). Sin probar en máquina.
+
 Cambio a pedido del usuario el 2026-11-09: **un solo valor de buffer** d en la zona de maleza: cada polígono se agranda
 2 x d, se disuelve y se reduce d. Solo cambia la geometría, antes de adaptarla al monitor: no cambia formatos, carpetas
 ni atributos. Sin probar en máquina.

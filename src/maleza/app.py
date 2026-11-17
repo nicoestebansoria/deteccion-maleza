@@ -17,11 +17,13 @@ from pathlib import Path
 
 # torch antes que Qt: en Windows, si Qt carga primero sus DLLs, torch puede fallar al inicializarse
 import torch  # noqa: F401
+import geopandas as gpd
 import rasterio
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
+from shapely.geometry import Point, mapping
 from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QButtonGroup,
                                QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QScrollBar,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -31,12 +33,13 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSp
 from maleza import review as rv
 from maleza.lote import (DRAWN_LABEL, PERIMETER_FILTER, best_lot, clip_ortho, clip_to_perimeter, clipped_path,
                          drawn_lot, is_fresh, lot_perimeter, perimeter_in, read_lots, reproject_to_utm, utm_path)
-from maleza.mapa import DRAWN_PREFIX, PASS_PREFIX, available_weights, build_map, ortho_info, ortho_preview
+from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, PASS_PREFIX, available_weights, build_map, ortho_info,
+                         ortho_preview)
 from maleza.polygonize import clip_border, green_components, ortho_footprint, polygonize_green
 from maleza.predict import detect_ortho, load_model
-from maleza.prescripcion import (DEFAULT_MONITOR, PROFILES, UNITS, adapt_to_monitor, build_prescription,
-                                 export_for_monitor, min_patch_m2, n_polygons, over_limit, pass_heading, safe_name,
-                                 summary)
+from maleza.prescripcion import (DEFAULT_MONITOR, PROFILES, UNITS, adapt_to_monitor, build_prescription, cell_at,
+                                 export_for_monitor, grid_cell, grid_frame, grid_lines, min_patch_m2, n_polygons,
+                                 over_limit, pass_heading, safe_name, summary)
 from maleza.tiles import TileServer
 from maleza.train import launch_training, run_status
 
@@ -163,6 +166,7 @@ QPushButton:pressed {{background: {_rgba(t['accent'], 55)};}}
 QPushButton:disabled {{color: {t['text2']}; border-color: {t['elevated']}; background: {t['panel']};}}
 QPushButton:flat {{border: none; background: transparent; padding: 2px 4px;}}
 QPushButton:flat:hover {{background: {_rgba(t['accent'], 20)};}}
+QPushButton:checked {{background: {_rgba(t['accent'], 60)}; border: 2px solid {t['accent']}; font-weight: 600;}}
 QPushButton#primary {{background: {t['accent']}; color: {t['on_accent']}; border: none; font-weight: 600;}}
 QPushButton#primary:hover {{background: {hover};}}
 QPushButton#primary:pressed {{background: {pressed};}}
@@ -264,12 +268,15 @@ class MapPage(QWebEnginePage):
     """Recibe del mapa el polígono dibujado (ver mapa._DrawBridge)."""
     drawn = Signal(str)
     pass_drawn = Signal(str)  # flecha A -> B de la dirección de la pasada
+    cell_clicked = Signal(str)  # [lat, lon] de un click con la edición de celdas activa
 
     def javaScriptConsoleMessage(self, level, message, line, source):
         if message.startswith(DRAWN_PREFIX):
             self.drawn.emit(message[len(DRAWN_PREFIX):])
         elif message.startswith(PASS_PREFIX):
             self.pass_drawn.emit(message[len(PASS_PREFIX):])
+        elif message.startswith(CELL_PREFIX):
+            self.cell_clicked.emit(message[len(CELL_PREFIX):])
 
 
 class NoWheelOnValues(QObject):
@@ -623,6 +630,18 @@ class MainWindow(QMainWindow):
         self.detect_queued = None          # _preview_key con "Detectar" pedido antes de que el orto esté listo
         self._sections_opened_for = None   # orto para el que ya se abrieron las secciones 1 y 2
         self._bands = {}                   # orto elegido -> cantidad de bandas (para habilitar Detectar antes)
+        # celdas editadas a mano sobre la prescripción: (grilla, columna, fila) -> (polígono, agregada). En orden: la
+        # última manda. Sobreviven a cambios de buffer, monitor o ajustes; se borran al detectar de nuevo.
+        self.cell_edits = OrderedDict()
+        self._edit_timer = QTimer(self)  # varios clicks seguidos: se regenera una vez, al parar
+        self._edit_timer.setSingleShot(True)
+        self._edit_timer.setInterval(700)
+        self._edit_timer.timeout.connect(self.make_prescription)
+        self._edit_note = ""  # aviso pasajero: ediciones descartadas porque cambió la grilla
+        self._grid_redraw = QTimer(self)  # con la edición activa, la grilla del mapa sigue al tamaño de celda
+        self._grid_redraw.setSingleShot(True)
+        self._grid_redraw.setInterval(400)
+        self._grid_redraw.timeout.connect(self._redraw_edit_grid)
         self.info = None
         self.utm = {}                      # orto elegido -> con cuál se trabaja: él mismo, o su copia en UTM si venía
         #                                    en grados (None mientras se reproyecta)
@@ -696,6 +715,7 @@ class MainWindow(QMainWindow):
         page = MapPage(self.view)
         page.drawn.connect(self.on_drawn)
         page.pass_drawn.connect(self.on_pass_drawn)
+        page.cell_clicked.connect(self.on_cell_clicked)
         self.view.setPage(page)
         # el mapa es un .html local que carga Leaflet y el satélite de internet
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
@@ -1080,6 +1100,24 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.rx_btn)
         self.rx_status = label("", "hint")
         bl.addWidget(self.rx_status)
+        # edición a mano de celdas de la grilla sobre la prescripción generada (pedido del usuario, 2026-11-17)
+        row = QHBoxLayout()
+        self.edit_btn = QPushButton("Editar celdas en el mapa")
+        self.edit_btn.setCheckable(True)
+        self.edit_btn.setEnabled(False)
+        self.edit_btn.setToolTip("Muestra la grilla en el mapa: cada click en una celda la agrega a la zona de maleza o "
+                                 "la saca. La grilla es la de la prescripción (tamaño de celda y dirección de la "
+                                 "pasada), aunque no esté marcada \"Usar grilla cuadrada\".")
+        self.edit_clear_btn = QPushButton("Borrar ediciones")
+        self.edit_clear_btn.setEnabled(False)
+        row.addWidget(self.edit_btn, 1)
+        row.addWidget(self.edit_clear_btn)
+        bl.addLayout(row)
+        self.edit_lbl = label("", "hint")
+        self.edit_lbl.hide()
+        bl.addWidget(self.edit_lbl)
+        self.edit_btn.toggled.connect(self._edit_mode_toggled)
+        self.edit_clear_btn.clicked.connect(self.clear_cell_edits)
         self.rx_export_btn = QPushButton("Exportar prescripción…")
         self.rx_export_btn.setEnabled(False)
         bl.addWidget(self.rx_export_btn)
@@ -1115,6 +1153,7 @@ class MainWindow(QMainWindow):
             w.setEnabled(False)
             self.c_grid.toggled.connect(w.setEnabled)
         self.s_grid.valueChanged.connect(self._rx_changed)
+        self.s_grid.valueChanged.connect(lambda *_: self.edit_btn.isChecked() and self._grid_redraw.start())
         self.heading_btn.clicked.connect(self.start_pass)
         self.c_grid.toggled.connect(self._grid_toggled)
         self._update_heading_label()
@@ -1507,6 +1546,9 @@ class MainWindow(QMainWindow):
         path = self.ortho()
         if self.det and (self.det["ortho"] != path or self.det["weights"] != self.weights()):
             self.det = self.final = self.polys = None
+            self.cell_edits.clear()  # eran de esos resultados
+            self._edit_note = ""
+            self._update_edit_label()
             self.clear_prescription()  # era de los resultados anteriores: no debe quedar dibujada en el mapa
             self._set_result_enabled(False)
             self.render_map()
@@ -1641,6 +1683,9 @@ class MainWindow(QMainWindow):
 
         def done(det):
             self.det = det
+            self.cell_edits.clear()  # las celdas editadas eran de la detección anterior
+            self._edit_note = ""
+            self._update_edit_label()
             self.area_section.set_open(False)  # al terminar la detección: plegar 1 y 2, abrir 3
             self.detect_section.set_open(False)
             self.settings_box.set_open(True)
@@ -1846,6 +1891,8 @@ class MainWindow(QMainWindow):
 
     def clear_prescription(self):
         self.rx = self.rx_boundary = None
+        self.edit_btn.setChecked(False)
+        self.edit_btn.setEnabled(False)
         self.rx_btn.setText("Generar prescripción")
         self.rx_status.setText("")
         self.rx_export_btn.setEnabled(False)
@@ -1853,6 +1900,110 @@ class MainWindow(QMainWindow):
             self.rx_table.item(i, 2).setText("—")
         self.rx_box.set_badge("Pendiente")
         self.rx_box.set_done(False)
+
+    # ---------- edición de celdas sobre la prescripción ----------
+
+    def _edit_frame(self):
+        """La misma grilla que usa make_prescription: lote sin simplificar, tamaño de celda y rumbo de la pasada."""
+        heading = pass_heading(*self.pass_line, self.polys.crs)[0] if self.pass_line else 0.0
+        return grid_frame(self.lot_boundary(self.det), self.s_grid.value(), heading)
+
+    @staticmethod
+    def _frame_key(frame):
+        return frame.cell, round(frame.heading, 6), round(frame.x0, 3), round(frame.y0, 3)
+
+    def _drop_stale_edits(self, frame=None):
+        """Cada edición es una celda de una grilla puntual. Si cambió el tamaño de celda o la dirección de la pasada,
+        ya no calza con la grilla nueva: se descarta y se avisa, en vez de mezclar celdas desalineadas."""
+        if not self.cell_edits or self.det is None or self.polys is None:
+            return
+        now = self._frame_key(frame or self._edit_frame())
+        stale = [k for k in self.cell_edits if k[:4] != now]
+        for k in stale:
+            del self.cell_edits[k]
+        if stale:
+            n = len(stale)
+            self._edit_note = (f"Se descart{'aron' if n > 1 else 'ó'} {n} edici{'ones' if n > 1 else 'ón'} "
+                               "porque cambió la grilla.")
+            self._update_edit_label()
+
+    def _redraw_edit_grid(self):
+        if self.edit_btn.isChecked():
+            self._update_edit_label()
+            self.render_map()
+
+    def _edit_layers(self):
+        """(líneas de la grilla, celdas editadas) para el mapa, solo con la edición activa."""
+        if not self.edit_btn.isChecked() or self.det is None or self.polys is None:
+            return None, ()
+        crs = self.polys.crs
+        frame = self._edit_frame()
+        self._drop_stale_edits(frame)
+        grid = gpd.GeoSeries([grid_lines(frame, self.lot_boundary(self.det))], crs=crs)
+        if not self.cell_edits:
+            return grid, ()
+        cells, added = zip(*self.cell_edits.values())
+        return grid, (gpd.GeoSeries(cells, crs=crs), list(added))
+
+    def _edit_mode_toggled(self, on):
+        self._update_edit_label()
+        self.render_map()
+
+    def on_cell_clicked(self, data):
+        """Click en el mapa con la edición activa: la celda se saca si hoy tiene maleza (más de la mitad) y se agrega
+        si no. Un segundo click en la misma celda la vuelve a cambiar. Se marca al instante y la prescripción se
+        regenera cuando se dejan de hacer clicks (_edit_timer)."""
+        if not self.edit_btn.isChecked() or self.rx is None or self.det is None:
+            return
+        lat, lon = json.loads(data)
+        crs = self.rx.crs
+        pt = gpd.GeoSeries([Point(lon, lat)], crs="EPSG:4326").to_crs(crs).iloc[0]
+        frame = self._edit_frame()
+        ij = cell_at(frame, pt.x, pt.y)
+        if ij is None:
+            return
+        cell = grid_cell(frame, *ij)
+        if not cell.intersects(self.lot_boundary(self.det)):
+            return
+        self._drop_stale_edits(frame)
+        self._edit_note = ""
+        key = self._frame_key(frame) + ij
+        if key in self.cell_edits:
+            add = not self.cell_edits.pop(key)[1]
+        else:
+            weed = self.rx.loc[self.rx["zona"] == "maleza"]
+            weed = weed.union_all() if len(weed) else None
+            add = not (weed is not None and weed.intersection(cell).area > 0.5 * cell.area)
+        self.cell_edits[key] = (cell, add)
+        cell_ll = gpd.GeoSeries([cell], crs=crs).to_crs("EPSG:4326").iloc[0]
+        self.view.page().runJavaScript(
+            f"window.malezaMarkCell && window.malezaMarkCell({json.dumps(mapping(cell_ll))}, {'true' if add else 'false'});")
+        self._update_edit_label()
+        self._edit_timer.start()
+
+    def clear_cell_edits(self):
+        self.cell_edits.clear()
+        self._edit_note = ""
+        self._update_edit_label()
+        if self.rx is not None:
+            self.make_prescription()
+
+    def _update_edit_label(self):
+        added = sum(1 for _, a in self.cell_edits.values() if a)
+        removed = len(self.cell_edits) - added
+        self.edit_clear_btn.setEnabled(bool(self.cell_edits))
+        if not self.edit_btn.isChecked() and not self.cell_edits and not self._edit_note:
+            self.edit_lbl.hide()
+            return
+        parts = [f"Celdas de {self.s_grid.value():g} m."]
+        if self.cell_edits:
+            parts.append(f"{added} agregada{'s' if added != 1 else ''}, {removed} sacada{'s' if removed != 1 else ''}.")
+        elif self.edit_btn.isChecked():
+            parts.append("Click en una celda del mapa para agregarla o sacarla.")
+        if self._edit_note:
+            parts.append(self._edit_note)
+        self.edit_lbl.setText(" ".join(parts))
+        self.edit_lbl.show()
 
     def lot_boundary(self, det):
         """Límite del lote: el perímetro cargado o, sin perímetro, el área con datos del orto."""
@@ -1872,6 +2023,8 @@ class MainWindow(QMainWindow):
         key, min_patch = self.rx_monitor.currentData(), self._min_patch()
         grid_m = self.s_grid.value() if self.c_grid.isChecked() else 0.0
         heading = pass_heading(*self.pass_line, polys.crs)[0] if self.pass_line else 0.0
+        self._drop_stale_edits()
+        edits = list(self.cell_edits.values())
         self.rx_btn.setEnabled(False)
         self.rx_export_btn.setEnabled(False)
         self.rx_status.setText("Generando prescripción…")
@@ -1886,7 +2039,7 @@ class MainWindow(QMainWindow):
                 if cached is None or cached[0] is not polys or cached[1] != args:
                     cached = self.rx_base = (polys, args, build_prescription(polys, base, **args))
             rx, boundary = adapt_to_monitor(cached[2], base, key, args["unit"], min_patch, grid_m,
-                                             heading)
+                                             heading, edits=edits, weed_rate=args["rx_weed"])
             return polys, boundary, rx
 
         def done(res):
@@ -1895,6 +2048,7 @@ class MainWindow(QMainWindow):
             if job_id != self.rx_job or p is not self.polys:  # se pidió otra o cambiaron los polígonos mientras se calculaba
                 return
             self.rx, self.rx_boundary = rx, boundary
+            self.edit_btn.setEnabled(True)
             self.rx_box.set_badge("Generada")
             self.rx_box.set_done(True)
             self.rx_btn.setText("Generar prescripción")
@@ -1990,7 +2144,9 @@ class MainWindow(QMainWindow):
             lots = None
             if self.lots:  # toda la capa, con su nombre y resaltado el lote elegido (recortado o no)
                 lots = self.lots["gdf"].assign(elegido=[i == self.selected_lot() for i in range(len(self.lots["gdf"]))])
-            m = build_map(url, bounds, boxes=self.final, polys=self.polys, view=view,
+            grid, edited = self._edit_layers()
+            m = build_map(url, bounds, boxes=self.final, polys=self.polys, view=view, grid=grid, cell_edits=edited,
+                          edit_cells=self.edit_btn.isChecked(),
                           boxes_visible=self.c_boxes.isChecked(), tiles=self.tiles.register(path), rx=self.rx, lots=lots,
                           pass_line=self.pass_line if self.c_grid.isChecked() else None,
                           pick_pass=self.pass_picking and self.c_grid.isChecked())
