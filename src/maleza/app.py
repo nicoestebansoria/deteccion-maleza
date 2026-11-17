@@ -21,7 +21,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
@@ -205,6 +205,7 @@ QLabel#warn {{color: {t['warn']};}}
 QLabel#error {{color: {t['error']};}}
 QLabel#hint {{color: {t['text2']};}}
 QFrame#section {{margin: 3px 0;}}
+QWidget#appHeader {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
 """
 
 
@@ -498,6 +499,23 @@ class MainWindow(QMainWindow):
         # from maleza.revision_rapida import ReviewTab  # TEMPORAL: revision_rapida
         # tabs.addTab(self._scroll(ReviewTab(self)), "Revisión (temporal)")
         tabs.setMinimumWidth(380)
+        # Con una sola pestaña, la tira de QTabWidget no aporta nada (REDISENO_UI.md paso 2): se oculta.
+        # Si Entrenamiento/Revisión vuelven, pasan a la barra superior (botones propios, no esta tira).
+        tabs.tabBar().setVisible(False)
+
+        header = QWidget()
+        header.setObjectName("appHeader")
+        header.setAttribute(Qt.WA_StyledBackground, True)
+        header.setFixedHeight(44)
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(16, 0, 16, 0)
+        title = QLabel("Detección de malezas")
+        title.setStyleSheet("font-weight: 700; font-size: 11pt;")
+        hl.addWidget(title)
+        hl.addStretch(1)
+        # Lugar para pestañas / selector de modelo / selector de tema (REDISENO_UI.md paso 2), vacío por
+        # ahora: pestañas y modelo están ocultos a pedido del usuario (sin relación con el rediseño) y
+        # el selector de tema es el paso 8.
 
         self.view = QWebEngineView()
         page = MapPage(self.view)
@@ -513,7 +531,14 @@ class MainWindow(QMainWindow):
         split.addWidget(self.view)
         split.setStretchFactor(1, 1)
         split.setSizes([420, 1080])
-        self.setCentralWidget(split)
+
+        central = QWidget()
+        central_lay = QVBoxLayout(central)
+        central_lay.setContentsMargins(0, 0, 0, 0)
+        central_lay.setSpacing(0)
+        central_lay.addWidget(header)
+        central_lay.addWidget(split, 1)
+        self.setCentralWidget(central)
 
         self._load_lists()
 
@@ -563,11 +588,17 @@ class MainWindow(QMainWindow):
         row.addWidget(self.ortho_combo, 1)
         row.addWidget(self.open_btn)
         bl.addLayout(row)
-        self.info_form = QFormLayout()
+        # Una sola línea (REDISENO_UI.md 3.1): los valores ya incluyen su unidad/etiqueta
+        # ("14151 x 9494 px", "5.0 cm/px"...), así que no hace falta repetir "Tamaño:", "Resolución:".
+        self.info_form = QHBoxLayout()
         self.info_lbls = {k: QLabel("—") for k in ("Tamaño", "Resolución", "Bandas", "CRS")}
-        for k, w in self.info_lbls.items():
+        for i, (k, w) in enumerate(self.info_lbls.items()):
+            w.setObjectName("hint")
             w.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            self.info_form.addRow(k + ":", w)
+            if i:
+                self.info_form.addWidget(label("·", "hint"))
+            self.info_form.addWidget(w)
+        self.info_form.addStretch(1)
         bl.addLayout(self.info_form)
         self.ortho_msg = label("", "warn")
         self.ortho_msg.hide()

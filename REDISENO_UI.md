@@ -237,7 +237,13 @@ del relleno antes de cambiar el tono. Reportar el resultado al usuario; no darlo
    `config.yaml`. Los 3 botones principales (`detect_btn`, `apply_btn`, `rx_btn`) llevan
    `objectName("primary")`. Probado con capturas de la ventana reconstruida sin la app real (sliders,
    checkboxes con tilde, botones primarios, tabla, combos).
-2. Barra superior (pestañas, modelo, tema) y encabezado del orto.
+2. ✅ (2026-11-16) Barra superior y encabezado del orto. Como pestañas y modelo seguían ocultos (pedido
+   aparte del usuario, sin relación con el rediseño) y el selector de tema es el paso 8, la barra
+   quedó con solo el nombre de la app, como anticipaba la nota de la sección 3 — vacía del lado derecho
+   por ahora, lista para sumar controles cuando corresponda. Además: se ocultó la tira de QTabWidget
+   (un solo tab no aporta nada sin Entrenamiento/Revisión) y el encabezado del orto (3.1) pasó a una
+   sola línea (`info_lbls` en un QHBoxLayout en vez de QFormLayout; mismos labels, mismas claves).
+   Probado con capturas de la ventana reconstruida sin la app real.
 3. Widget `Section` y migración de los grupos 1–4, conservando todas las conexiones de señales.
 4. Básico/Avanzado en Ajustes.
 5. Pie fijo con «Aplicar ajustes».
