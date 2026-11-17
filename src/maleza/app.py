@@ -18,11 +18,12 @@ from pathlib import Path
 # torch antes que Qt: en Windows, si Qt carga primero sus DLLs, torch puede fallar al inicializarse
 import torch  # noqa: F401
 import rasterio
-from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QButtonGroup,
+                               QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QScrollBar,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
@@ -268,11 +269,27 @@ class MapPage(QWebEnginePage):
             self.pass_drawn.emit(message[len(PASS_PREFIX):])
 
 
-class NoWheelSlider(QSlider):
-    """La rueda del mouse no cambia el valor: pasa al panel, que sigue scrolleando."""
+class NoWheelOnValues(QObject):
+    """Filtro de eventos de toda la app: la rueda del mouse no cambia el valor de ningún control (sliders,
+    desplegables, cuadros numéricos), a pedido del usuario (2026-11-17). Antes solo los sliders lo
+    hacían; los desplegables y la tabla de dosis cambiaban de valor al pasar la rueda por encima mientras
+    se scrolleaba el panel. La rueda se reenvía al área con scroll más cercana, que sigue scrolleando.
+    Las barras de scroll y el mapa (QWebEngineView) no se tocan."""
 
-    def wheelEvent(self, event):
-        event.ignore()
+    VALUE_WIDGETS = (QComboBox, QAbstractSpinBox, QAbstractSlider)
+
+    def eventFilter(self, obj, event):
+        if (event.type() != QEvent.Wheel or not isinstance(obj, self.VALUE_WIDGETS)
+                or isinstance(obj, QScrollBar)):
+            return False
+        area = obj.parentWidget()
+        # la más cercana que realmente scrollee: la tabla de dosis es un área de scroll sin scroll
+        while area is not None and not (isinstance(area, QAbstractScrollArea)
+                                        and area.verticalScrollBar().maximum() > 0):
+            area = area.parentWidget()
+        if area is not None:
+            QApplication.sendEvent(area.viewport(), event)
+        return True
 
 
 class FloatSlider(QWidget):
@@ -282,7 +299,7 @@ class FloatSlider(QWidget):
         super().__init__()
         self.lo, self.step = lo, step
         self.decimals = max(0, -math.floor(math.log10(step)))
-        self.slider = NoWheelSlider(Qt.Horizontal)
+        self.slider = QSlider(Qt.Horizontal)  # la rueda la bloquea NoWheelOnValues
         self.slider.setRange(0, round((hi - lo) / step))
         self.slider.setValue(round((min(max(value, lo), hi) - lo) / step))
         self.val = QLabel()
@@ -583,6 +600,8 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg, config_path):
         super().__init__()
         self.cfg, self.config_path = cfg, str(config_path)
+        self._wheel_filter = NoWheelOnValues(self)  # la rueda nunca cambia valores (ver la clase)
+        QApplication.instance().installEventFilter(self._wheel_filter)
         self.theme_key = cfg.get("ui", {}).get("tema") if cfg.get("ui", {}).get("tema") in THEMES else DEFAULT_THEME
         self.theme = THEMES[self.theme_key]
         self.tmp = tempfile.TemporaryDirectory(prefix="maleza_", ignore_cleanup_errors=True)

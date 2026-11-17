@@ -93,6 +93,12 @@ Ocultos a pedido del usuario (2026-11-16), no eliminados del código: el selecto
 pestañas Entrenamiento y Revisión (temporal) (`tabs.addTab(...)` comentado en `app.py`, `TrainingTab` y
 `revision_rapida.ReviewTab` siguen ahí). Volver a mostrarlos cuando haga falta reentrenar o revisar nuevo.
 
+Rueda del mouse (2026-11-17, pedido del usuario): no cambia el valor de ningún control (sliders,
+desplegables, cuadros numéricos como la tabla de dosis). Lo hace un solo filtro de eventos de toda la app
+(`NoWheelOnValues`, instalado en `MainWindow.__init__`), que reenvía la rueda al área con scroll más
+cercana para que el panel siga scrolleando. Reemplaza a `NoWheelSlider`, que solo cubría los sliders.
+Los controles nuevos que se agreguen quedan cubiertos solos, sin tener que acordarse.
+
 1. **Ortomosaico:** la app arranca vacía (2026-11-09: ya no lista `data/orthos`); se abre con **Abrir…** desde
    cualquier carpeta. Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
    El recorte se hace con un perímetro cargado o **dibujado en el mapa** (polígono o rectángulo, Leaflet.draw): el mapa
