@@ -6,7 +6,7 @@
 #   MyDrive/weed_detection/runs/                         -> runs/   (para reusar best.pt)
 
 ui:
-  tema: grafito  # grafito (gris muy oscuro, acento azul, predeterminado) | gris | claro. REDISENO_UI.md.
+  tema: gris  # grafito (gris muy oscuro, acento azul, predeterminado) | gris | claro. REDISENO_UI.md.
                  # Se puede cambiar desde la barra superior de la app (selector "Tema"); al cambiarlo
                  # ahí, la app reescribe este valor sola (no toca el resto del archivo).
 

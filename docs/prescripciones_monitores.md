@@ -96,7 +96,24 @@ sus reportes PDF ("El archivo contiene solo las áreas donde se debe aplicar her
 - `.prj` WGS84 en WKT de ESRI (`GCS_WGS_1984`). `.cpg` con `ISO-8859-1`.
 - Coordenadas con precisión doble completa. Grilla de 5 m girada según el lote (la grilla de la app es aparte).
 
-El perfil `case_pro700` copia todo esto salvo la grilla (`as_boundary=True`). **Nuestro export no se probó
+### Puentes entre manchones (2026-11-18)
+
+Fuente: el usuario pasó dos capas para Pro 700 (`funciona` de Avansys y `no_funciona`, la que generaba la app) y
+confirmó que la primera funciona y la segunda no. Diferencia de geometría (el resto del formato era igual):
+
+- En el de Avansys los manchones están **unidos entre sí por puentes finos**: franjas rectas de **0,5 m** de ancho
+  entre los puntos más cercanos de dos manchones, de hasta ~10 m de largo. Quedan 45 partes (sin los puentes serían
+  229). Ninguna parte queda a menos de 10 m de otra: se unen los manchones separados por **menos de 10 m** (a 10,0 m
+  justos, como dos celdas vacías de la grilla de 5 m, no se unen).
+- La unión es un árbol (cada par de grupos se une una sola vez, por el puente más corto), no todos los pares cercanos:
+  hay ~190 puentes para ~250 pares a menos de 10 m.
+- El archivo de la app tenía 129 partes sueltas.
+
+Implementado como `_bridge_patches` (árbol de distancia mínima, Kruskal) con `bridge_m=10.0` en el perfil. Rehecho
+sobre el archivo de Avansys sin sus puentes, da 44 partes y 13 huecos (Avansys: 45 y 13). **Sin probar en máquina**
+el archivo nuevo. No se sabe si lo que pide el monitor son los puentes en sí o menos partes por registro.
+
+El perfil `case_pro700` copia todo esto salvo la grilla (`as_boundary=True`, `bridge_m=10.0`). **Nuestro export no se probó
 todavía en la máquina.**
 
 ## Requisitos para el exportador (implementados el 2026-11-06, sin probar en máquina)
@@ -146,6 +163,9 @@ grilla, la celda se suma o se resta del contorno del buffer. Las ediciones se ap
 (`apply_cell_edits`) después del buffer y de la grilla y antes de simplificar y adaptar al monitor, así que el
 resultado pasa por las mismas reglas del perfil (huecos, máximo de polígonos, límite). La dosis de una celda
 agregada es la de la maleza (`weed_rate`). Solo cambia la geometría: no cambia formatos, carpetas ni atributos.
+Desde el 2026-11-19, a pedido del usuario, las ediciones se aplican al exportar (o al generar de nuevo) y no en
+cada click: "Exportar prescripción…" regenera con las ediciones pendientes y después guarda, así que el archivo
+siempre las incluye.
 En el mismo cambio, la grilla se ancla en el lote **sin simplificar** (antes, en el simplificado), para que las
 celdas del mapa coincidan exactamente con las de la prescripción; la grilla puede correrse unos centímetros
 respecto de prescripciones anteriores. Probado solo en la app y con `verificar.py` (Trimble Precision IQ e ISOXML

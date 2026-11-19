@@ -1,6 +1,6 @@
 # Contexto del proyecto (para retomar)
 
-Última actualización: 2026-11-02 (paso de Streamlit a app de escritorio).
+Última actualización: 2026-11-19 (mapa sin recargas y en canvas; ediciones de celdas aplicadas al exportar).
 
 ## Qué es
 
@@ -29,6 +29,11 @@ panel por pasos), 8 pasos, un commit por paso en `dev`. Resumen:
    modos, a pedido del usuario. Modo recordado con QSettings (no en config.yaml).
 5. Pie fijo con "Aplicar ajustes" y "Hay cambios sin aplicar": queda fuera del scroll del panel, siempre
    visible. El botón ya no cambia de texto al haber cambios (lo avisa el nuevo texto de al lado).
+   Debajo, desde 2026-11-18, "Empezar de cero (otro ortomosaico)" (`reset_session`): sin reiniciar la app,
+   descarga orto, perímetro, detección, prescripción, celdas editadas, flecha de la pasada y cachés de esos
+   archivos. Conserva ajustes y modelos cargados; no borra nada del disco. Sube `self._session` y `run` descarta
+   lo que termine en segundo plano de la sesión anterior. No se puede usar mientras corre una detección, una
+   reproyección o un recorte (avisa). Reemplazó a un botón que relanzaba el proceso, a pedido del usuario.
 6. Barra de resultados (`self.cards`/`self.status`/`self.c_boxes`) arriba del mapa, hermana de
    `self.view` (no superpuesta), en vez del QGroupBox "5. Resultado". Etiquetas más cortas y "A aplicar"
    resaltada con el acento. Se probaron números con dígitos de ancho fijo (OpenType `tnum`) y se
@@ -84,9 +89,20 @@ después de este arreglo puntual — haría falta reabrirla para confirmarlo a o
 
 ## Pipeline actual de la app
 
-Ventana Qt: panel izquierdo con pestaña Detección y mapa folium en un QWebEngineView a la derecha. Los
-cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan con
-un debounce de 400 ms y el mapa se redibuja conservando el encuadre.
+Ventana Qt: panel izquierdo con pestaña Detección y mapa Leaflet (armado con folium) en un QWebEngineView a la
+derecha. Los cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan
+con un debounce de 400 ms.
+
+Mapa sin recargas (2026-11-19, a pedido del usuario por los lags al pasar de paso y al mover el mapa): la página
+(`mapa.build_base_map`) se carga una sola vez. `MainWindow.render_map` le manda por `runJavaScript` solo las capas
+que cambiaron (`_push` compara por identidad el GeoDataFrame de cada capa); del lado JS, `window.maleza.set`,
+`setOrtho`, `showBoxes` y `setEdit` (en `mapa._MapBridge`). Los polígonos se dibujan en canvas (`prefer_canvas`)
+y no en SVG; el orden de las capas lo mantiene `reorder()` con `bringToFront`. Las coordenadas van con 7
+decimales (~1 cm). Medido con el orto de prueba (1472 polígonos): antes cada cambio rearmaba un HTML de 5.6 MB
+(1.2 s en Python) y recargaba la página entera; ahora la página pesa 17 KB, los polígonos se mandan una vez
+(3.3 MB, ~0.8 s) y un click de edición manda solo esa capa. `_show_placeholder` reemplaza el mapa por un aviso, y
+el mapa se vuelve a cargar entero en el próximo `render_map`. Migrar la app a otro lenguaje no se hizo: el
+mapa lo dibuja Chromium, no Python.
 
 Ocultos a pedido del usuario (2026-11-16), no eliminados del código: el selector de modelo (siempre usa
 `predict.weights` de config.yaml; `self.weights_combo` sigue existiendo, solo que `box.hide()`) y las
@@ -141,7 +157,7 @@ chicos.
    - `green_max_expand_m = 0`: sin límite. Con el límite de 5 m aparecían cortes rectos en los manchones.
    - Todos los ajustes son sliders visibles. Los polígonos se recalculan solos; la máscara de verde
      se cachea (2 entradas) por orto + umbral + resolución + cierre.
-   - Orto en el mapa: de lejos, una vista previa WebP de 2048 px (~35 cm/px) embebida en el HTML; desde
+   - Orto en el mapa: de lejos, una vista previa WebP de 2048 px (~35 cm/px) mandada como data URI (`mapa.ortho_js`); desde
      zoom 18, teselas a resolución completa de `tiles.TileServer` (servidor HTTP local en 127.0.0.1,
      puerto aleatorio, lee el .tif con WarpedVRT a EPSG:3857). Ambas en un panel propio debajo de los
      polígonos. Una pantalla en zoom 21 carga en ~0.5 s.
@@ -152,7 +168,7 @@ chicos.
      ayuda en lecturas reducidas (probado), las franjas en paralelo sí. Con `clip=` lee solo la ventana del lote.
      ortomosaico_2/3/4 son multiespectrales (5 bandas float32): la vista sale negra, igual que antes (la app es
      para RGB).
-   - El mapa folium muestra los polígonos (las cajas se prenden con un checkbox o el selector de capas). El orto se reproyecta
+   - El mapa muestra los polígonos (las cajas se prenden con un checkbox o el selector de capas). El orto se reproyecta
      a EPSG:3857 con WarpedVRT; sin eso quedaba corrido hasta 12 m.
    - El botón de exportar polígonos (GPKG/GeoJSON/SHP) se sacó de la app a pedido del usuario (2026-11-08);
      la salida es la prescripción. `polygonize.export` sigue para el CLI (`maleza predict`).
@@ -235,9 +251,13 @@ manchones gigantes). Tabla en `outputs/<orto>/calibracion.csv`; detecciones crud
   - Edición de celdas (2026-11-17, pedido del usuario): botón "Editar celdas en el mapa" en la sección
     Prescripción, habilitado cuando hay prescripción. Dibuja la grilla (`mapa.GRID_STYLE`) y cada click
     (`mapa.CELL_PREFIX`, `MainWindow.on_cell_clicked`) cambia la celda: si hoy tiene maleza en más de la mitad se
-    saca, si no se agrega; otro click la vuelve a cambiar. Se marca al instante con `window.malezaMarkCell` (borde
-    blanco = agregada, rayada y oscura = sacada) y la prescripción se regenera 700 ms después del último click
-    (`_edit_timer`). Las ediciones (`self.cell_edits`) se conservan al cambiar buffer, dosis o monitor; se borran
+    saca, si no se agrega; otro click la vuelve a cambiar. Cada click solo actualiza la capa "Celdas editadas" (borde
+    blanco = agregada, rayada y oscura = sacada), sin recargar el mapa. La prescripción **no** se regenera en cada
+    click: las ediciones se aplican al tocar "Exportar prescripción…" (o "Generar prescripción"). Reemplaza lo
+    anterior (regenerar 700 ms después del último click con `_edit_timer`), a pedido del usuario el 2026-11-19.
+    `rx_edits` guarda las ediciones que tiene la prescripción generada; si difieren (`_edits_pending`),
+    `export_prescription` llama a `make_prescription(then=export_prescription)` y sigue con la exportación. Mientras
+    tanto, la tabla de hectáreas y el conteo de polígonos son los de antes de editar. Las ediciones (`self.cell_edits`) se conservan al cambiar buffer, dosis o monitor; se borran
     al cambiar la detección, con "Borrar ediciones", y se descartan con aviso si cambia el tamaño de celda o la
     pasada (`_drop_stale_edits`), porque ya no calzan con la grilla. No se guardan en disco. En
     `adapt_to_monitor`, `apply_cell_edits` va después del buffer y la grilla y antes de simplificar. Mientras se
@@ -245,6 +265,7 @@ manchones gigantes). Tabla en `outputs/<orto>/calibracion.csv`; detecciones crud
   - Shapefile en WGS84 (.prj de ESRI), una fila por polígono, con `RATE` (N 10.2) como único campo. El fondo va
     solo si se marca la casilla. Excepción: Pro 700 / IntelliView III-IV (`as_boundary`) copia el archivo de Avansys
     que funciona cargado como límite: solo maleza, un registro multiparte con huecos, `rx` N 5.4 = 0.
+    Desde 2026-11-18 une los manchones a menos de 10 m con puentes de 0,5 m (`_bridge_patches`), como ese archivo.
   - ISOXML v3.3 con grilla tipo 1: TZN 0 = fuera del lote, 1 = fondo, 2 = maleza. DDI 1 (L/ha, ×100
     mm³/m²) o DDI 6 (kg/ha, ×100 mg/m²). La primera celda del BIN es la esquina sudoeste.
   - DJI: carpeta `DJI/Shapefile` (límite) + `DJI/Rx` (GeoTIFF de dosis), copiando lo que exporta
@@ -254,7 +275,8 @@ manchones gigantes). Tabla en `outputs/<orto>/calibracion.csv`; detecciones crud
   - Config en `prescripcion:` de `config.yaml`.
   - **Formatos por monitor (carpetas de pendrive, límites, dosis 0, requisitos pendientes):** ver
     [docs/prescripciones_monitores.md](docs/prescripciones_monitores.md) (relevamiento 2026-11-06).
-- `src/maleza/mapa.py`: vista previa del orto, `build_map` (folium) y listados de ortos/pesos.
+- `src/maleza/mapa.py`: vista previa del orto, página del mapa (`build_base_map`, `_MapBridge`), capas para mandarle
+  (`*_layer`, `layer_js`, `ortho_js`) y listados de ortos/pesos.
 - `src/maleza/polygonize.py`: `green_components`, `polygonize_green`, `polygonize` (GrabCut, que ya
   no se usa en la app) y `export`.
 - `src/maleza/predict.py`: `detect_ortho`, `merge_tiles_nms`.

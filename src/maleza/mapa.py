@@ -1,10 +1,14 @@
-"""Mapa folium y datos del ortomosaico para la app (sin UI)."""
+"""Mapa (Leaflet vía folium) y datos del ortomosaico para la app (sin UI).
+
+La página del mapa se carga una sola vez (build_base_map). Después la app le manda cada capa por runJavaScript
+(ortho_js, layer_js + *_layer) y solo cuando esa capa cambió: no se recarga la página al pasar de un paso a otro, al
+prender una capa ni al editar celdas (pedido del usuario, 2026-11-19)."""
 import glob
-import html
 import io
 import json
 import math
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import folium
@@ -26,6 +30,7 @@ from maleza.lote import perimeter_in
 
 PREVIEW_MAX_PX = 2048
 PREVIEW_WORKERS = min(8, os.cpu_count() or 1)  # más de 8 hilos no acelera (medido con los ortos reales)
+SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 LOT_LABEL_STYLE = ("transform:translate(-50%,-50%);width:max-content;background:rgba(0,0,0,.6);color:#fff;"
                    "padding:1px 6px;border-radius:3px;font:12px sans-serif")
 DRAWN_PREFIX = "RECORTE_DIBUJADO:"  # así avisa el mapa a la app, por la consola de JS, del polígono dibujado
@@ -51,11 +56,14 @@ def _point_label(text):
             f'padding:0 4px;border-radius:3px;width:max-content">{text}</div>')
 
 
-class _DrawBridge(MacroElement):
-    """Herramientas de dibujo en castellano y envío del polígono terminado a la app. Va antes del control Draw, que lee
-    los textos al crearse."""
+class _MapBridge(MacroElement):
+    """Todo lo que el mapa hace después de cargarse, sin recargar la página. Arma las capas vacías y expone
+    window.maleza para que la app las llene o las cambie (ver layer_js y ortho_js). También: textos de las
+    herramientas de dibujo en castellano, envío del polígono dibujado, flecha de la pasada y clicks de la edición de
+    celdas. Va antes del control Draw, que lee los textos al crearse."""
     _template = Template("""{% macro script(this, kwargs) %}
         (function () {
+            var map = {{ this._parent.get_name() }};
             var d = L.drawLocal.draw;
             d.toolbar.buttons.polygon = "Dibujar polígono de recorte";
             d.toolbar.buttons.rectangle = "Dibujar rectángulo de recorte";
@@ -67,24 +75,136 @@ class _DrawBridge(MacroElement):
             d.handlers.polyline.error = "<strong>Error:</strong> los bordes no se pueden cruzar";
             d.handlers.rectangle.tooltip = {start: "Hacé click y arrastrá para marcar el recorte"};
             d.handlers.simpleshape.tooltip = {end: "Soltá el mouse para terminar"};
-            {{ this._parent.get_name() }}.on("draw:created", function (e) {
+            map.on("draw:created", function (e) {
                 console.log("{{ this.prefix }}" + JSON.stringify(e.layer.toGeoJSON().geometry));
+                // el dibujo no queda en el mapa: la app lo muestra como lote (antes lo borraba la recarga)
+                setTimeout(function () { {{ this.drawn_group }}.clearLayers(); }, 0);
             });
 
-            // flecha de la pasada: click en A, click en B (hacia donde avanza la máquina). Esc cancela.
-            var map = {{ this._parent.get_name() }};
+            // ---- capas: grupos fijos que la app vacía y vuelve a llenar ----
+            var NAMES = {orto: "Ortomosaico", lots: "Lotes", rx: "Prescripción", polys: "Malezas (polígonos)",
+                         boxes: "Detecciones (cajas)", pass: "Dirección de la pasada", grid: "Grilla de edición",
+                         edits: "Celdas editadas"};
+            // orden de dibujo, de abajo hacia arriba. Con canvas todas las capas comparten un lienzo y lo agregado
+            // último queda arriba: después de cada cambio se reordena (reorder).
+            var ORDER = ["lots", "rx", "polys", "boxes", "pass", "grid", "edits"];
+            map.createPane("orto").style.zIndex = 350;  // arriba del satélite y debajo de los polígonos (400)
+            var sat = L.tileLayer("{{ this.sat_url }}", {attribution: "Esri World Imagery", maxZoom: 24,
+                // en zonas rurales Esri no tiene imagen más fina: de cerca muestra "Map data not available"
+                maxNativeZoom: 17}).addTo(map);
+            var KEYS = Object.keys(NAMES), byName = {};
+            KEYS.forEach(function (k) { byName[NAMES[k]] = KEYS.indexOf(k); });
+            var ctl = L.control.layers({"Satélite": sat}, {}, {collapsed: true, sortLayers: true,
+                sortFunction: function (a, b, na, nb) { return (byName[na] || 0) - (byName[nb] || 0); }}).addTo(map);
+            var groups = {}, listed = {};
+            Object.keys(NAMES).forEach(function (k) { groups[k] = L.featureGroup().addTo(map); });
+            map.removeLayer(groups.boxes);  // las cajas arrancan ocultas (casilla de la barra de resultados)
+            function listIt(k, has) {  // en el control de capas solo figuran las que tienen algo
+                if (has && !listed[k]) { ctl.addOverlay(groups[k], NAMES[k]); listed[k] = true; }
+                else if (!has && listed[k]) { ctl.removeLayer(groups[k]); listed[k] = false; }
+            }
+            function reorder() { ORDER.forEach(function (k) { groups[k].bringToFront(); }); }
+            map.on("overlayadd", reorder);
+            function esc(v) {
+                return String(v).replace(/[&<>"]/g, function (c) {
+                    return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]; });
+            }
+            function tooltip(fields) {  // [[propiedad, título], ...]; números con el formato local, como antes
+                return function (f, layer) {
+                    var rows = fields.filter(function (p) { return f.properties[p[0]] != null; }).map(function (p) {
+                        var v = f.properties[p[0]];
+                        return "<tr><th style='text-align:left;padding-right:6px'>" + p[1] + "</th><td>" +
+                               esc(typeof v === "number" ? v.toLocaleString() : v) + "</td></tr>";
+                    });
+                    if (rows.length) layer.bindTooltip("<table>" + rows.join("") + "</table>", {sticky: true});
+                };
+            }
+            function icon(html) { return L.divIcon({iconSize: [0, 0], className: "", html: html}); }
+            var BUILD = {
+                lots: function (data) {
+                    var out = [L.geoJSON(data, {interactive: false, style: function (f) {
+                        return f.properties.elegido ? {color: "#00e5ff", weight: 2.5, fill: false}
+                                                    : {color: "#ffffff", weight: 1.5, dashArray: "6 6", fill: false};
+                    }})];
+                    data.features.forEach(function (f) {  // un tooltip permanente solo se abre en el primer lote
+                        out.push(L.marker([f.properties.ly, f.properties.lx], {interactive: false, icon: icon(
+                            '<div style="{{ this.lot_label_style }}">' + esc(f.properties.nombre) + "</div>")}));
+                    });
+                    return out;
+                },
+                rx: function (data) {
+                    return [L.geoJSON(data, {style: function (f) {
+                        var w = f.properties.zona === "maleza";
+                        return {color: w ? "#b000ff" : "#2e7d32", weight: 1.5, fillOpacity: w ? 0.3 : 0.15};
+                    }, onEachFeature: tooltip([["zona", "Zona"], ["rx", "rx"], ["unidad", "Unidad"], ["ha", "ha"]])})];
+                },
+                polys: function (data) {
+                    return [L.geoJSON(data, {style: function (f) {
+                        return {color: f.properties.source === "exg" ? "#ff8c00" : "#ff2d2d", weight: 1.5,
+                                fillOpacity: 0.35};
+                    }, onEachFeature: tooltip([["confidence", "Confianza"], ["area_m2", "Área m²"], ["source", "Origen"],
+                                               ["metodo", "Método"], ["verde_pico", "Verde pico"]])})];
+                },
+                boxes: function (data) {
+                    return [L.geoJSON(data, {style: function (f) {
+                        return {color: f.properties.source === "manual" ? "#00b0ff" : "#ffd400", weight: 1.2,
+                                fillOpacity: 0};
+                    }, onEachFeature: tooltip([["confidence", "Confianza"], ["source", "Origen"]])})];
+                },
+                pass: function (p) {
+                    return [L.polyline([p.a, p.b], {color: "{{ this.color }}", weight: 3, interactive: false}),
+                            L.marker(p.b, {interactive: false, icon: icon(p.arrow)}),
+                            L.marker(p.a, {interactive: false, icon: icon(p.label_a)}),
+                            L.marker(p.b, {interactive: false, icon: icon(p.label_b)})];
+                },
+                grid: function (data) {
+                    return [L.geoJSON(data, {interactive: false, style: function () { return {{ this.grid_style }}; }})];
+                },
+                edits: function (data) {
+                    return [L.geoJSON(data, {interactive: false, style: function (f) {
+                        return f.properties.agregada ? {{ this.added_style }} : {{ this.removed_style }};
+                    }})];
+                }
+            };
+            window.maleza = {
+                // data: GeoJSON (FeatureCollection) o el objeto de la flecha; null vacía la capa
+                set: function (k, data) {
+                    groups[k].clearLayers();
+                    var has = !!data && (!data.features || data.features.length > 0);
+                    if (has) BUILD[k](data).forEach(function (l) { groups[k].addLayer(l); });
+                    listIt(k, has);
+                    reorder();
+                },
+                // vista previa (data URI) y teselas a resolución completa desde el zoom 18; fit: encuadrar el orto
+                setOrtho: function (o, fit) {
+                    var b = L.latLngBounds([[o.bounds[1], o.bounds[0]], [o.bounds[3], o.bounds[2]]]);
+                    groups.orto.clearLayers();
+                    groups.orto.addLayer(L.imageOverlay(o.url, b, {pane: "orto"}));
+                    if (o.tiles) groups.orto.addLayer(L.tileLayer(o.tiles, {pane: "orto", minZoom: 18, maxZoom: 24,
+                        maxNativeZoom: o.native_zoom, bounds: b, attribution: "Ortomosaico"}));
+                    listIt("orto", true);
+                    if (fit) map.fitBounds(b);
+                },
+                showBoxes: function (on) {
+                    if (on) { map.addLayer(groups.boxes); reorder(); } else { map.removeLayer(groups.boxes); }
+                },
+                setEdit: function (on) { setEdit(on); }
+            };
+
+            // ---- flecha de la pasada: click en A, click en B (hacia donde avanza la máquina). Esc cancela ----
+            var box = map.getContainer(), editing = false;
+            function cursor() { box.style.cursor = (window._passPick || editing) ? "crosshair" : ""; }
             window.malezaCancelPass = function () { if (window._passPick) window._passPick(); };
             window.malezaPickPass = function () {
                 window.malezaCancelPass();
-                var a = null, line = null, layer = L.layerGroup().addTo(map), box = map.getContainer();
+                var a = null, line = null, layer = L.layerGroup().addTo(map);
                 var tip = L.DomUtil.create("div", "", box);
                 tip.style.cssText = "{{ this.hint_style }}";
                 tip.innerHTML = "Dirección de la pasada: hacé click en el punto <b>A</b> (Esc cancela)";
-                box.style.cursor = "crosshair";
                 function stop() {
                     map.off("click", click); map.off("mousemove", move);
                     document.removeEventListener("keydown", key);
-                    tip.remove(); layer.remove(); box.style.cursor = ""; window._passPick = null;
+                    tip.remove(); layer.remove(); window._passPick = null; cursor();
                 }
                 function click(e) {
                     if (!a) {
@@ -104,38 +224,39 @@ class _DrawBridge(MacroElement):
                 map.on("click", click); map.on("mousemove", move);
                 document.addEventListener("keydown", key);
                 window._passPick = stop;
+                cursor();
             };
-            {% if this.pick %}window.malezaPickPass();{% endif %}
 
-            // edición de celdas: cada click avisa a la app, que decide si la celda se agrega o se saca
-            var drawing = false;
+            // ---- edición de celdas: cada click avisa a la app, que decide si la celda se agrega o se saca ----
+            var drawing = false, etip = null;
             map.on("draw:drawstart", function () { drawing = true; });
             map.on("draw:drawstop", function () { drawing = false; });
-            var marks = L.layerGroup().addTo(map);
-            window.malezaMarkCell = function (geom, add) {  // la app marca la celda al instante, antes de regenerar
-                L.geoJSON(geom, {style: add ? {{ this.added_style }} : {{ this.removed_style }},
-                                 interactive: false}).addTo(marks);
-            };
-            {% if this.edit %}
-            var ebox = map.getContainer(), etip = L.DomUtil.create("div", "", ebox);
-            etip.style.cssText = "{{ this.edit_hint_style }}";
-            etip.innerHTML = "Edición de celdas: click en una celda para agregarla o sacarla de la prescripción";
-            ebox.style.cursor = "crosshair";
+            function setEdit(on) {
+                editing = on;
+                if (on && !etip) {
+                    etip = L.DomUtil.create("div", "", box);
+                    etip.style.cssText = "{{ this.edit_hint_style }}";
+                    etip.innerHTML = "Edición de celdas: click en una celda para agregarla o sacarla de la prescripción";
+                } else if (!on && etip) {
+                    etip.remove(); etip = null;
+                }
+                cursor();
+            }
             map.on("click", function (e) {
-                if (drawing || window._passPick) return;  // esos clicks son de otra herramienta
+                if (!editing || drawing || window._passPick) return;  // esos clicks son de otra herramienta
                 console.log("{{ this.cell_prefix }}" + JSON.stringify([e.latlng.lat, e.latlng.lng]));
             });
-            {% endif %}
         })();
     {% endmacro %}""")
 
-    def __init__(self, pick=False, edit=False):
+    def __init__(self, drawn_group):
         super().__init__()
-        self._name = "DrawBridge"
+        self._name = "MapBridge"
+        self.drawn_group = drawn_group.get_name()
         self.prefix, self.pass_prefix, self.color, self.hint_style = DRAWN_PREFIX, PASS_PREFIX, PASS_COLOR, HINT_STYLE
-        self.pick = pick  # abrir el mapa ya marcando la dirección de la pasada
-        self.edit, self.cell_prefix = edit, CELL_PREFIX  # edición de celdas activa
+        self.cell_prefix, self.sat_url, self.lot_label_style = CELL_PREFIX, SAT_URL, LOT_LABEL_STYLE
         self.edit_hint_style = HINT_STYLE.replace("top:10px", "bottom:28px")  # abajo: arriba va el de la pasada
+        self.grid_style = json.dumps(GRID_STYLE)
         self.added_style, self.removed_style = json.dumps(CELL_ADDED_STYLE), json.dumps(CELL_REMOVED_STYLE)
 
 
@@ -203,7 +324,7 @@ def ortho_preview(path, clip=None):
     reproject(rgb, rgba[:3], resampling=Resampling.bilinear, **common)
     reproject(alpha.astype(np.uint8) * 255, rgba[3], resampling=Resampling.nearest, **common)
     buf = io.BytesIO()
-    # WebP: ~10 veces más liviano que PNG; va embebido en el HTML del mapa en cada redibujo
+    # WebP: ~10 veces más liviano que PNG; la app lo manda al mapa como data URI (ortho_js)
     Image.fromarray(np.moveaxis(rgba, 0, -1)).save(buf, format="WEBP", quality=85)
     # en 3857 el rectángulo está alineado con lon/lat: estos bounds son exactos
     bounds = transform_bounds("EPSG:3857", "EPSG:4326", *array_bounds(dst_h, dst_w, dst_transform))
@@ -226,99 +347,93 @@ def available_weights(cfg):
     return found
 
 
-def build_map(preview_url, bounds, boxes=None, polys=None, view=None, boxes_visible=False, tiles=None,
-              tiles_min_zoom=18, rx=None, lots=None, pass_line=None, pick_pass=False, grid=None, cell_edits=(),
-              edit_cells=False):
-    """preview_url: URL (o data URI) de la imagen de ortho_preview; bounds: (w, s, e, n) en WGS84.
-    view: (lat, lon, zoom) para conservar el encuadre al redibujar; sin view se encuadra el orto.
-    tiles: (url XYZ, zoom nativo) de tiles.TileServer: desde tiles_min_zoom el orto se ve a resolución completa.
-    rx: GeoDataFrame de prescripción.build_prescription (zonas maleza / fondo).
-    lots: GeoDataFrame de lotes para elegir (columnas nombre, elegido): contorno con su nombre, celeste si está elegido.
-    pass_line: ((latA, lonA), (latB, lonB)) dirección de la pasada, se dibuja como flecha de A a B.
-    pick_pass: el mapa arranca con la herramienta de marcar la pasada activa.
-    grid: líneas de la grilla de edición (GeoSeries en cualquier CRS); cell_edits: [(celda, agregada)] (GeoSeries de
-    celdas y lista de bool), las editadas a mano; edit_cells: cada click en el mapa avisa a la app (CELL_PREFIX)."""
-    w, s, e, n = bounds
-    center, zoom = ([view[0], view[1]], view[2]) if view else ([(s + n) / 2, (w + e) / 2], 17)
-    m = folium.Map(location=center, zoom_start=zoom, max_zoom=24, tiles=None)
-    folium.TileLayer(
-        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        attr="Esri World Imagery", name="Satélite", max_zoom=24,
-        max_native_zoom=17,  # en zonas rurales Esri no tiene imagen más fina: de cerca muestra "Map data not available"
-    ).add_to(m)
-    # panel propio para el orto: arriba del satélite y debajo de los polígonos (overlayPane, z 400)
-    folium.map.CustomPane("orto", z_index=350).add_to(m)
-    orto = folium.FeatureGroup(name="Ortomosaico").add_to(m)
-    folium.raster_layers.ImageOverlay(image=preview_url, bounds=[[s, w], [n, e]], pane="orto").add_to(orto)
-    if tiles:
-        url, native_zoom = tiles
-        folium.TileLayer(url, attr="Ortomosaico", pane="orto", min_zoom=tiles_min_zoom, max_zoom=24,
-                         max_native_zoom=native_zoom, bounds=[[s, w], [n, e]], overlay=True).add_to(orto)
+# ---------- mapa ----------
 
-    if lots is not None and len(lots):
-        lots = lots[["nombre", "elegido", "geometry"]].to_crs("EPSG:4326")
-        group = folium.FeatureGroup(name="Lotes").add_to(m)
-        folium.GeoJson(lots, style_function=lambda f: {"color": "#00e5ff", "weight": 2.5, "fill": False}
-                       if f["properties"]["elegido"] else {"color": "#ffffff", "weight": 1.5, "dashArray": "6 6",
-                                                           "fill": False},
-                       interactive=False).add_to(group)
-        for nombre, geom in zip(lots["nombre"], lots.geometry):  # un tooltip permanente solo se abre en el primer lote
-            at = geom.representative_point()
-            folium.Marker([at.y, at.x], interactive=False, icon=folium.DivIcon(
-                icon_size=(0, 0), html=f'<div style="{LOT_LABEL_STYLE}">{html.escape(nombre)}</div>')).add_to(group)
-    if rx is not None and len(rx):
-        folium.GeoJson(
-            rx.to_crs("EPSG:4326"), name="Prescripción",
-            style_function=lambda f: {"color": "#b000ff" if f["properties"]["zona"] == "maleza" else "#2e7d32",
-                                      "weight": 1.5, "fillOpacity": 0.3 if f["properties"]["zona"] == "maleza" else 0.15},
-            tooltip=folium.GeoJsonTooltip(["zona", "rx", "unidad", "ha"], aliases=["Zona", "rx", "Unidad", "ha"],
-                                          localize=True),
-        ).add_to(m)
-    if polys is not None and len(polys):
-        folium.GeoJson(
-            polys.to_crs("EPSG:4326"), name="Malezas (polígonos)",
-            style_function=lambda f: {"color": "#ff8c00" if f["properties"]["source"] == "exg" else "#ff2d2d",
-                                      "weight": 1.5, "fillOpacity": 0.35},
-            tooltip=folium.GeoJsonTooltip(
-                [c for c in ("confidence", "area_m2", "source", "metodo", "verde_pico") if c in polys],
-                aliases=[a for c, a in [("confidence", "Confianza"), ("area_m2", "Área m²"), ("source", "Origen"),
-                                        ("metodo", "Método"), ("verde_pico", "Verde pico")] if c in polys],
-                localize=True),
-        ).add_to(m)
-    if boxes is not None and len(boxes):
-        folium.GeoJson(
-            boxes[["confidence", "source", "geometry"]].to_crs("EPSG:4326"), name="Detecciones (cajas)",
-            show=boxes_visible,
-            style_function=lambda f: {"color": "#00b0ff" if f["properties"]["source"] == "manual" else "#ffd400",
-                                      "weight": 1.2, "fillOpacity": 0},
-            tooltip=folium.GeoJsonTooltip(["confidence", "source"], aliases=["Confianza", "Origen"], localize=True),
-        ).add_to(m)
-    if pass_line:
-        (lat_a, lon_a), (lat_b, lon_b) = pass_line
-        group = folium.FeatureGroup(name="Dirección de la pasada").add_to(m)
-        folium.PolyLine(pass_line, color=PASS_COLOR, weight=3, interactive=False).add_to(group)
-        # ángulo en pantalla (Web Mercator conserva los ángulos): x = lon, y = Mercator de la latitud
-        merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
-        angle = math.degrees(math.atan2(math.radians(lon_b - lon_a), merc(lat_b) - merc(lat_a)))
-        folium.Marker(pass_line[1], interactive=False,
-                      icon=folium.DivIcon(icon_size=(0, 0), html=_arrow_head(angle))).add_to(group)
-        for text, at in (("A", pass_line[0]), ("B", pass_line[1])):
-            folium.Marker(at, interactive=False, icon=folium.DivIcon(icon_size=(0, 0), html=_point_label(text))).add_to(group)
-    if grid is not None and not grid.empty:
-        group = folium.FeatureGroup(name="Grilla de edición").add_to(m)
-        folium.GeoJson(grid.to_crs("EPSG:4326"), style_function=lambda f: GRID_STYLE, interactive=False).add_to(group)
-    if cell_edits:
-        cells, added = cell_edits
-        edited = gpd.GeoDataFrame({"agregada": added}, geometry=cells).to_crs("EPSG:4326")
-        folium.GeoJson(edited, name="Celdas editadas", interactive=False,
-                       style_function=lambda f: CELL_ADDED_STYLE if f["properties"]["agregada"]
-                       else CELL_REMOVED_STYLE).add_to(m)
-    folium.LayerControl().add_to(m)
-    _DrawBridge(pick_pass, edit_cells).add_to(m)
-    Draw(show_geometry_on_click=False, edit_options={"edit": False, "remove": False},
+def build_base_map():
+    """Página del mapa, vacía: se carga una sola vez y después la app le manda las capas (ortho_js, layer_js). Los
+    polígonos se dibujan en canvas y no en SVG: con miles de polígonos el zoom y el arrastre no se traban."""
+    m = folium.Map(location=[-34.6, -60.0], zoom_start=6, max_zoom=24, tiles=None, prefer_canvas=True)
+    drawn = folium.FeatureGroup(name="Dibujo", control=False).add_to(m)
+    _MapBridge(drawn).add_to(m)
+    Draw(feature_group=drawn, show_geometry_on_click=False, edit_options={"edit": False, "remove": False},
          draw_options={"polygon": {"allowIntersection": False, "showArea": False, "shapeOptions": {"color": "#00e5ff"}},
                        "rectangle": {"showArea": False, "shapeOptions": {"color": "#00e5ff"}},
                        "polyline": False, "circle": False, "marker": False, "circlemarker": False}).add_to(m)
-    if not view:
-        m.fit_bounds([[s, w], [n, e]])
     return m
+
+
+def ortho_js(preview_url, bounds, tiles=None, fit=False):
+    """preview_url: data URI de ortho_preview; bounds: (w, s, e, n) en WGS84; tiles: (url XYZ, zoom nativo) de
+    tiles.TileServer, para ver el orto a resolución completa desde el zoom 18; fit: encuadrar el orto."""
+    o = {"url": preview_url, "bounds": list(bounds), "tiles": tiles[0] if tiles else None,
+         "native_zoom": tiles[1] if tiles else None}
+    return f"window.maleza.setOrtho({json.dumps(o)}, {'true' if fit else 'false'});"
+
+
+def layer_js(name, data):
+    """Llena una capa del mapa con data (texto JSON de uno de los *_layer de abajo) o la vacía (data None)."""
+    return f"window.maleza.set({json.dumps(name)}, {data or 'null'});"
+
+
+_LONG_DECIMALS = re.compile(r"(\.\d{7})\d+")
+
+
+def _to_json(gdf):
+    """GeoJSON en WGS84 con 7 decimales como máximo (~1 cm): sin recortar, los polígonos del orto de prueba pesan
+    el doble y el mapa tarda más en recibirlos."""
+    return _LONG_DECIMALS.sub(r"\1", gdf.to_crs("EPSG:4326").to_json(drop_id=True))
+
+
+def _geojson(gdf, columns):
+    """FeatureCollection (texto JSON) con solo las columnas que usa el mapa."""
+    if gdf is None or not len(gdf):
+        return None
+    return _to_json(gdf[[c for c in columns if c in gdf] + ["geometry"]])
+
+
+def lots_layer(lots):
+    """lots: GeoDataFrame de lotes (columnas nombre, elegido): contorno con su nombre, celeste si está elegido."""
+    if lots is None or not len(lots):
+        return None
+    lots = lots[["nombre", "elegido", "geometry"]].to_crs("EPSG:4326")
+    at = lots.geometry.representative_point()
+    return _to_json(lots.assign(lx=at.x, ly=at.y))
+
+
+def rx_layer(rx):
+    """rx: GeoDataFrame de prescripción.build_prescription (zonas maleza / fondo)."""
+    return _geojson(rx, ["zona", "rx", "unidad", "ha"])
+
+
+def polys_layer(polys):
+    return _geojson(polys, ["confidence", "area_m2", "source", "metodo", "verde_pico"])
+
+
+def boxes_layer(boxes):
+    return _geojson(boxes, ["confidence", "source"])
+
+
+def pass_layer(pass_line):
+    """pass_line: ((latA, lonA), (latB, lonB)) dirección de la pasada, se dibuja como flecha de A a B."""
+    if not pass_line:
+        return None
+    (lat_a, lon_a), (lat_b, lon_b) = pass_line
+    # ángulo en pantalla (Web Mercator conserva los ángulos): x = lon, y = Mercator de la latitud
+    merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+    angle = math.degrees(math.atan2(math.radians(lon_b - lon_a), merc(lat_b) - merc(lat_a)))
+    return json.dumps({"a": [lat_a, lon_a], "b": [lat_b, lon_b], "arrow": _arrow_head(angle),
+                       "label_a": _point_label("A"), "label_b": _point_label("B")})
+
+
+def grid_layer(grid):
+    """grid: líneas de la grilla de edición (GeoSeries en cualquier CRS)."""
+    if grid is None or grid.empty:
+        return None
+    return _to_json(gpd.GeoDataFrame(geometry=grid))
+
+
+def edits_layer(cells, added):
+    """Celdas editadas a mano: cells (GeoSeries) y added (lista de bool, True si se agregó)."""
+    if cells is None or not len(cells):
+        return None
+    return _to_json(gpd.GeoDataFrame({"agregada": list(added)}, geometry=cells))

@@ -6,6 +6,7 @@ Lanzar con:  uv run maleza app   (o doble click en abrir_app.bat)
 import base64
 import json
 import math
+import numbers
 import os
 import re
 import sys
@@ -23,7 +24,7 @@ from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from shapely.geometry import Point, mapping
+from shapely.geometry import Point
 from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QButtonGroup,
                                QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QScrollBar,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
@@ -33,8 +34,9 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSp
 from maleza import review as rv
 from maleza.lote import (DRAWN_LABEL, PERIMETER_FILTER, best_lot, clip_ortho, clip_to_perimeter, clipped_path,
                          drawn_lot, is_fresh, lot_perimeter, perimeter_in, read_lots, reproject_to_utm, utm_path)
-from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, PASS_PREFIX, available_weights, build_map, ortho_info,
-                         ortho_preview)
+from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, PASS_PREFIX, available_weights, boxes_layer, build_base_map,
+                         edits_layer, grid_layer, layer_js, lots_layer, ortho_info, ortho_js, ortho_preview,
+                         pass_layer, polys_layer, rx_layer)
 from maleza.polygonize import clip_border, green_components, ortho_footprint, polygonize_green
 from maleza.predict import detect_ortho, load_model
 from maleza.prescripcion import (DEFAULT_MONITOR, PROFILES, UNITS, adapt_to_monitor, build_prescription, cell_at,
@@ -617,6 +619,7 @@ class MainWindow(QMainWindow):
         self.theme = THEMES[self.theme_key]
         self.tmp = tempfile.TemporaryDirectory(prefix="maleza_", ignore_cleanup_errors=True)
         self._tasks = set()
+        self._session = 0                  # sube con "Empezar de cero": descarta lo que termine de antes (run)
         self.models = {}
         self.tiles = TileServer()          # orto a resolución completa en el mapa al acercarse
         self.footprints = {}               # orto -> polígono del área con datos (para excluir el borde)
@@ -633,10 +636,9 @@ class MainWindow(QMainWindow):
         # celdas editadas a mano sobre la prescripción: (grilla, columna, fila) -> (polígono, agregada). En orden: la
         # última manda. Sobreviven a cambios de buffer, monitor o ajustes; se borran al detectar de nuevo.
         self.cell_edits = OrderedDict()
-        self._edit_timer = QTimer(self)  # varios clicks seguidos: se regenera una vez, al parar
-        self._edit_timer.setSingleShot(True)
-        self._edit_timer.setInterval(700)
-        self._edit_timer.timeout.connect(self.make_prescription)
+        # Las ediciones se aplican a la prescripción al exportar (o al generarla de nuevo), no en cada click (pedido
+        # del usuario, 2026-11-19). rx_edits: las que usó la prescripción que está generada.
+        self.rx_edits = ()
         self._edit_note = ""  # aviso pasajero: ediciones descartadas porque cambió la grilla
         self._grid_redraw = QTimer(self)  # con la edición activa, la grilla del mapa sigue al tamaño de celda
         self._grid_redraw.setSingleShot(True)
@@ -658,8 +660,10 @@ class MainWindow(QMainWindow):
         self.rx_base = None  # (polígonos, ajustes, zonas sin adaptar a un monitor)
         self.rx_base_lock = threading.Lock()
         self.poly_busy = self.poly_pending = False
-        self.map_name, self.map_n = None, 0
-        self.pass_line = None      # ((latA, lonA), (latB, lonB)) dirección de la pasada marcada en el mapa
+        # La página del mapa se carga una vez (_load_map_page) y las capas se le mandan por JS (render_map).
+        # _map_state: None (muestra un aviso), "loading" o "ready". _map_sent: capa -> lo que ya se le mandó.
+        self._map_state, self._map_sent, self._map_url = None, {}, None
+        self.pass_line = None     # ((latA, lonA), (latB, lonB)) dirección de la pasada marcada en el mapa
         self.pass_picking = False  # se está marcando la flecha
 
         self.setWindowTitle("Detección de malezas en ortomosaicos")
@@ -719,7 +723,8 @@ class MainWindow(QMainWindow):
         self.view.setPage(page)
         # el mapa es un .html local que carga Leaflet y el satélite de internet
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        self.view.setHtml(self._map_placeholder("Elegí un ortomosaico para ver el mapa."))
+        self.view.loadFinished.connect(self._map_loaded)
+        self._show_placeholder("Elegí un ortomosaico para ver el mapa.")
 
         # La barra de resultados va arriba del mapa, hermana de self.view (REDISENO_UI.md 3.6: no
         # superpuesta, para no depender de reposicionarla a mano sobre el QWebEngineView).
@@ -755,6 +760,11 @@ class MainWindow(QMainWindow):
         return (f"<body style='font-family:sans-serif;color:{t['text2']};background:{t['bg']};padding:2em'>"
                f"{text}</body>")
 
+    def _show_placeholder(self, text):
+        """Reemplaza el mapa por un aviso. El mapa se vuelve a cargar entero cuando haya algo que mostrar."""
+        self._map_state, self._map_sent = None, {}
+        self.view.setHtml(self._map_placeholder(text))
+
     def _set_theme(self, key):
         """Selector de tema (REDISENO_UI.md paso 8): cambia en caliente, sin reabrir la app. Los colores
         de las capas del mapa y las franjas rojo/naranja de Ajustes no dependen del tema (son hex fijos,
@@ -765,8 +775,8 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         app.setPalette(build_palette(self.theme))
         app.setStyleSheet(build_qss(self.theme))
-        if not self.ortho():  # sin orto, el mapa muestra el placeholder: refrescarlo con el tema nuevo
-            self.view.setHtml(self._map_placeholder("Elegí un ortomosaico para ver el mapa."))
+        if self._map_state is None and not self.ortho_combo.currentData():  # muestra el aviso: refrescarlo
+            self._show_placeholder("Elegí un ortomosaico para ver el mapa.")
         self._save_tema(key)
 
     def _save_tema(self, key):
@@ -797,12 +807,81 @@ class MainWindow(QMainWindow):
         footer = QWidget()
         footer.setObjectName("panelFooter")
         footer.setAttribute(Qt.WA_StyledBackground, True)
-        fl = QHBoxLayout(footer)
-        fl.setContentsMargins(16, 10, 16, 10)
+        outer = QVBoxLayout(footer)
+        outer.setContentsMargins(16, 10, 16, 10)
+        outer.setSpacing(8)
+        fl = QHBoxLayout()
         fl.setSpacing(12)
         fl.addWidget(self.apply_warn, 1)
         fl.addWidget(self.apply_btn)
+        outer.addLayout(fl)
+        # a pedido del usuario (2026-11-18): empezar de cero con otro ortomosaico sin cerrar la app
+        reset_btn = QPushButton("Empezar de cero (otro ortomosaico)")
+        reset_btn.setToolTip("Descarga el ortomosaico, el perímetro, la detección y la prescripción. "
+                             "Los ajustes y el modelo quedan como están. Los archivos en disco no se borran.")
+        reset_btn.clicked.connect(self.reset_session)
+        outer.addWidget(reset_btn)
         return footer
+
+    def reset_session(self):
+        """Vuelve al estado de recién abierta, sin reiniciar: saca el orto, el perímetro, la detección, la
+        prescripción, las celdas editadas, la flecha de la pasada y las cachés de esos archivos. Conserva los ajustes
+        (umbrales, dosis, monitor, tema) y los modelos ya cargados. No borra nada del disco. Lo que termine después
+        en segundo plano se descarta (self._session, ver run)."""
+        if self.progress.isVisible() or self.clip_progress.isVisible():
+            QMessageBox.information(self, "Empezar de cero", "Esperá a que termine el proceso en curso "
+                                                             "(detección, reproyección o recorte).")
+            return
+        if self.ortho_combo.currentData() and QMessageBox.question(
+                self, "Empezar de cero",
+                "Se descargan el ortomosaico, el perímetro, la detección y la prescripción.\n"
+                "Lo que no se exportó se pierde. Los ajustes quedan como están.\n\n¿Empezar de cero?"
+        ) != QMessageBox.Yes:
+            return
+        self._session += 1
+        self._grid_redraw.stop()
+        self.info = self.perim = self.lots = self.lot_auto = self.clipping = None
+        self.det = self.final = self.polys = None
+        self.rx_base = None
+        self.lot_auto_job += 1
+        self.rx_job += 1
+        self.poly_busy = self.poly_pending = False
+        self.utm, self.clips, self._bands, self.previews, self.footprints = {}, {}, {}, {}, {}
+        self._previews_pending = set()
+        self.green_cache.clear()
+        self.cell_edits.clear()
+        self._edit_note = ""
+        self._map_key = None
+        self.rx_edits = ()
+        self.pass_line, self.pass_picking = None, False
+        self.detect_queued = self._sections_opened_for = None
+
+        self.ortho_combo.blockSignals(True)
+        self.ortho_combo.clear()
+        self.ortho_combo.setCurrentIndex(-1)
+        self.ortho_combo.blockSignals(False)
+        for w in (self.ortho_combo, self.open_btn, self.perim_btn, self.weights_combo):
+            w.setEnabled(True)
+        for w in (self.info_row, self.ortho_msg, self.clip_progress, self.progress):
+            w.hide()
+        self.perim_lbl.setText("Sin perímetro: se usa todo el ortomosaico.")
+        self.perim_clear.setEnabled(False)
+        self.lots_combo.blockSignals(True)
+        self.lots_combo.clear()
+        self.lots_combo.blockSignals(False)
+        self.lots_combo.setEnabled(True)
+        self.lots_combo.hide()
+        self.clip_btn.hide()
+        self.clear_prescription()
+        self._update_edit_label()
+        self._update_heading_label()
+        self.status.setText("")
+        self._set_result_enabled(False)
+        self.area_section.set_open(True)
+        for s in (self.detect_section, self.settings_box, self.rx_box):
+            s.set_open(False)
+        self._show_placeholder("Elegí un ortomosaico para ver el mapa.")
+        self.on_selection_changed()
 
     def _build_results_bar(self):
         """Barra de resultados (REDISENO_UI.md 3.6): hermana de self.view en el panel derecho, no
@@ -1120,6 +1199,8 @@ class MainWindow(QMainWindow):
         self.edit_clear_btn.clicked.connect(self.clear_cell_edits)
         self.rx_export_btn = QPushButton("Exportar prescripción…")
         self.rx_export_btn.setEnabled(False)
+        self.rx_export_btn.setToolTip("Aplica las celdas editadas en el mapa (si hay) y guarda la prescripción "
+                                      "para el monitor elegido.")
         bl.addWidget(self.rx_export_btn)
         lay.addWidget(box)
         lay.addStretch(1)
@@ -1258,22 +1339,29 @@ class MainWindow(QMainWindow):
     def run(self, fn, on_done, on_progress=None, on_fail=None):
         task = Task(fn)
         self._tasks.add(task)  # sin referencia, Python lo libera antes de que emita
+        session = self._session  # si se tocó "Empezar de cero" mientras corría, el resultado se descarta
 
         def finish(*_):
             self._tasks.discard(task)
 
+        def done(res):
+            if session == self._session:
+                on_done(res)
+
         def fail(tb):
             print(tb, file=sys.stderr)
+            if session != self._session:
+                return
             if on_fail:
                 on_fail()
             QMessageBox.critical(self, "Error", tb.strip().splitlines()[-1] + "\n\n" + tb)
 
-        task.done.connect(on_done)
+        task.done.connect(done)
         task.failed.connect(fail)
         task.done.connect(finish)
         task.failed.connect(finish)
         if on_progress:
-            task.progress.connect(on_progress)
+            task.progress.connect(lambda *a: on_progress(*a) if session == self._session else None)
         task.start()
 
     # ---------- 1. ortomosaico ----------
@@ -1626,7 +1714,7 @@ class MainWindow(QMainWindow):
                 self.render_map()
             return
         if self._map_key is None or self._map_key[0] != key[0]:  # otro orto: el mapa anterior ya no sirve
-            self.view.setHtml(self._map_placeholder("Preparando la vista del ortomosaico…"))
+            self._show_placeholder("Preparando la vista del ortomosaico…")
         if key in self._previews_pending:
             return
         self._previews_pending.add(key)
@@ -1824,7 +1912,7 @@ class MainWindow(QMainWindow):
             self.render_map()
 
     def start_pass(self):
-        if not self.map_name:
+        if self._map_state != "ready":
             self.heading_lbl.setText("Abrí un ortomosaico para marcar la dirección en el mapa.")
             return
         self.pass_picking = True  # si el mapa se redibuja mientras se marca, arranca marcando de nuevo
@@ -1932,27 +2020,14 @@ class MainWindow(QMainWindow):
             self._update_edit_label()
             self.render_map()
 
-    def _edit_layers(self):
-        """(líneas de la grilla, celdas editadas) para el mapa, solo con la edición activa."""
-        if not self.edit_btn.isChecked() or self.det is None or self.polys is None:
-            return None, ()
-        crs = self.polys.crs
-        frame = self._edit_frame()
-        self._drop_stale_edits(frame)
-        grid = gpd.GeoSeries([grid_lines(frame, self.lot_boundary(self.det))], crs=crs)
-        if not self.cell_edits:
-            return grid, ()
-        cells, added = zip(*self.cell_edits.values())
-        return grid, (gpd.GeoSeries(cells, crs=crs), list(added))
-
     def _edit_mode_toggled(self, on):
         self._update_edit_label()
         self.render_map()
 
     def on_cell_clicked(self, data):
         """Click en el mapa con la edición activa: la celda se saca si hoy tiene maleza (más de la mitad) y se agrega
-        si no. Un segundo click en la misma celda la vuelve a cambiar. Se marca al instante y la prescripción se
-        regenera cuando se dejan de hacer clicks (_edit_timer)."""
+        si no. Un segundo click en la misma celda la vuelve a cambiar. Solo se marca en el mapa (capa "Celdas
+        editadas", sin recargar la página): la prescripción las aplica al exportar (_edits_pending)."""
         if not self.edit_btn.isChecked() or self.rx is None or self.det is None:
             return
         lat, lon = json.loads(data)
@@ -1975,18 +2050,21 @@ class MainWindow(QMainWindow):
             weed = weed.union_all() if len(weed) else None
             add = not (weed is not None and weed.intersection(cell).area > 0.5 * cell.area)
         self.cell_edits[key] = (cell, add)
-        cell_ll = gpd.GeoSeries([cell], crs=crs).to_crs("EPSG:4326").iloc[0]
-        self.view.page().runJavaScript(
-            f"window.malezaMarkCell && window.malezaMarkCell({json.dumps(mapping(cell_ll))}, {'true' if add else 'false'});")
         self._update_edit_label()
-        self._edit_timer.start()
+        self.render_map()
+
+    def _edit_state(self):
+        return tuple((k, add) for k, (_, add) in self.cell_edits.items())
+
+    def _edits_pending(self):
+        """Hay ediciones que la prescripción generada todavía no tiene."""
+        return self.rx is not None and self._edit_state() != self.rx_edits
 
     def clear_cell_edits(self):
         self.cell_edits.clear()
         self._edit_note = ""
         self._update_edit_label()
-        if self.rx is not None:
-            self.make_prescription()
+        self.render_map()
 
     def _update_edit_label(self):
         added = sum(1 for _, a in self.cell_edits.values() if a)
@@ -2000,6 +2078,8 @@ class MainWindow(QMainWindow):
             parts.append(f"{added} agregada{'s' if added != 1 else ''}, {removed} sacada{'s' if removed != 1 else ''}.")
         elif self.edit_btn.isChecked():
             parts.append("Click en una celda del mapa para agregarla o sacarla.")
+        if self._edits_pending():
+            parts.append("Se aplican a la prescripción al exportar.")
         if self._edit_note:
             parts.append(self._edit_note)
         self.edit_lbl.setText(" ".join(parts))
@@ -2013,7 +2093,8 @@ class MainWindow(QMainWindow):
             self.footprints[det["ortho"]] = ortho_footprint(det["ortho"])
         return self.footprints[det["ortho"]]
 
-    def make_prescription(self):
+    def make_prescription(self, then=None):
+        """then: se llama con la prescripción ya lista (la usa export_prescription para aplicar las ediciones)."""
         if self.polys is None:
             return
         det, polys = self.det, self.polys
@@ -2024,7 +2105,7 @@ class MainWindow(QMainWindow):
         grid_m = self.s_grid.value() if self.c_grid.isChecked() else 0.0
         heading = pass_heading(*self.pass_line, polys.crs)[0] if self.pass_line else 0.0
         self._drop_stale_edits()
-        edits = list(self.cell_edits.values())
+        edits, edit_state = list(self.cell_edits.values()), self._edit_state()
         self.rx_btn.setEnabled(False)
         self.rx_export_btn.setEnabled(False)
         self.rx_status.setText("Generando prescripción…")
@@ -2047,7 +2128,7 @@ class MainWindow(QMainWindow):
             p, boundary, rx = res
             if job_id != self.rx_job or p is not self.polys:  # se pidió otra o cambiaron los polígonos mientras se calculaba
                 return
-            self.rx, self.rx_boundary = rx, boundary
+            self.rx, self.rx_boundary, self.rx_edits = rx, boundary, edit_state
             self.edit_btn.setEnabled(True)
             self.rx_box.set_badge("Generada")
             self.rx_box.set_done(True)
@@ -2065,11 +2146,17 @@ class MainWindow(QMainWindow):
             self.rx_status.setText(status)
             self.rx_export_btn.setEnabled(len(rx) > 0)
             self.show_metrics()
+            self._update_edit_label()
             self.render_map()
+            if then and len(rx):
+                then()
 
         self.run(job, done, on_fail=lambda: (self.rx_btn.setEnabled(True), self.rx_status.setText("")))
 
     def export_prescription(self):
+        if self._edits_pending():  # primero se aplican las celdas editadas; después sigue la exportación
+            self.make_prescription(then=self.export_prescription)
+            return
         key = self.rx_monitor.currentData()
         monitor = PROFILES[key]
         limit = over_limit(self.rx, key)
@@ -2119,13 +2206,19 @@ class MainWindow(QMainWindow):
     # ---------- mapa ----------
 
     def render_map(self):
-        """Redibuja el mapa conservando el encuadre actual (salvo con otro orto u otro recorte: ahí lo encuadra)."""
+        """Pone el mapa al día: le manda por JS solo las capas que cambiaron desde la última vez (_push), sin recargar
+        la página ni mover el encuadre (salvo con otro orto u otro recorte: ahí lo encuadra). La página se carga una
+        sola vez (_load_map_page); mientras carga no se manda nada y al terminar se manda todo (_map_loaded)."""
         key = self._preview_key()
         if key not in self.previews:
             return
-        if key != self._map_key:
-            self._map_key, self.map_name = key, None
+        if self._map_state != "ready":
+            if self._map_state is None:
+                self._load_map_page()
+            return
         url, bounds = self.previews[key]
+        fit = key != self._map_key
+        self._map_key = key
         # teselas a resolución completa (desde zoom 18): el orto recortado si ya está; si no, el entero (o el original
         # en grados mientras se reproyecta)
         path = self.ortho() or self.base_ortho() or key[0]
@@ -2136,33 +2229,71 @@ class MainWindow(QMainWindow):
                 self._update_heading_label()
                 self._rx_changed()
 
-        def draw(view_json):
-            try:
-                view = json.loads(view_json) if view_json else None
-            except ValueError:
-                view = None
-            lots = None
-            if self.lots:  # toda la capa, con su nombre y resaltado el lote elegido (recortado o no)
-                lots = self.lots["gdf"].assign(elegido=[i == self.selected_lot() for i in range(len(self.lots["gdf"]))])
-            grid, edited = self._edit_layers()
-            m = build_map(url, bounds, boxes=self.final, polys=self.polys, view=view, grid=grid, cell_edits=edited,
-                          edit_cells=self.edit_btn.isChecked(),
-                          boxes_visible=self.c_boxes.isChecked(), tiles=self.tiles.register(path), rx=self.rx, lots=lots,
-                          pass_line=self.pass_line if self.c_grid.isChecked() else None,
-                          pick_pass=self.pass_picking and self.c_grid.isChecked())
-            self.map_name = m.get_name()
-            self.map_n += 1
-            # se alterna el nombre del archivo para que el visor lo cargue de nuevo
-            out = os.path.join(self.tmp.name, f"mapa_{self.map_n % 2}.html")
-            m.save(out)
-            self.view.load(QUrl.fromLocalFile(out))
+        self._push("orto", (url, tuple(bounds), path),
+                   lambda: ortho_js(url, bounds, self.tiles.register(path), fit))
+        lots, chosen = (self.lots["gdf"], self.selected_lot()) if self.lots else (None, None)
+        # toda la capa de lotes, con su nombre y resaltado el lote elegido (recortado o no)
+        self._push("lots", (lots, chosen), lambda: layer_js("lots", lots_layer(
+            lots.assign(elegido=[i == chosen for i in range(len(lots))]) if lots is not None else None)))
+        rx, polys, boxes = self.rx, self.polys, self.final
+        self._push("rx", (rx,), lambda: layer_js("rx", rx_layer(rx)))
+        self._push("polys", (polys,), lambda: layer_js("polys", polys_layer(polys)))
+        self._push("boxes", (boxes,), lambda: layer_js("boxes", boxes_layer(boxes)))
+        boxes_on = self.c_boxes.isChecked()
+        self._push("boxes_on", (boxes_on,), lambda: f"window.maleza.showBoxes({'true' if boxes_on else 'false'});")
+        pass_line = self.pass_line if self.c_grid.isChecked() else None
+        self._push("pass", (pass_line,), lambda: layer_js("pass", pass_layer(pass_line)))
 
-        if self.map_name:
-            js = (f"(function(){{try{{var c={self.map_name}.getCenter();"
-                  f"return JSON.stringify([c.lat, c.lng, {self.map_name}.getZoom()]);}}catch(e){{return '';}}}})()")
-            self.view.page().runJavaScript(js, 0, draw)
-        else:
-            draw(None)
+        # edición de celdas: grilla de la prescripción y celdas editadas, solo con la edición activa
+        edit_on = self.edit_btn.isChecked() and self.det is not None and self.polys is not None
+        frame = boundary = None
+        if edit_on:
+            frame, boundary = self._edit_frame(), self.lot_boundary(self.det)
+            self._drop_stale_edits(frame)
+        crs = self.polys.crs if self.polys is not None else None
+        fk = self._frame_key(frame) if frame else None
+        self._push("grid", (fk, boundary), lambda: layer_js("grid", grid_layer(
+            gpd.GeoSeries([grid_lines(frame, boundary)], crs=crs) if frame else None)))
+        edits = list(self.cell_edits.values()) if edit_on else []
+        self._push("edits", (fk, self._edit_state() if edit_on else ()), lambda: layer_js("edits", edits_layer(
+            gpd.GeoSeries([c for c, _ in edits], crs=crs) if edits else None, [a for _, a in edits])))
+        self._push("edit_on", (edit_on,), lambda: f"window.maleza.setEdit({'true' if edit_on else 'false'});")
+
+    def _push(self, name, ident, make_js):
+        """Manda al mapa el JS de make_js() si `ident` cambió desde la última vez para esa capa. ident: tupla con los
+        objetos de los que sale la capa (se comparan por identidad: un GeoDataFrame nuevo es otra capa) y valores
+        simples (por igualdad). Se guarda la tupla, así esos objetos no se liberan y su identidad no se reutiliza."""
+        def same(a, b):
+            if isinstance(a, tuple) and isinstance(b, tuple):
+                return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+            if a is b:
+                return True
+            return isinstance(a, (str, numbers.Number)) and type(a) is type(b) and a == b
+
+        if name in self._map_sent and same(self._map_sent[name], ident):
+            return
+        self._map_sent[name] = ident
+        self.view.page().runJavaScript(make_js())
+
+    def _load_map_page(self):
+        self._map_state, self._map_sent = "loading", {}
+        out = os.path.join(self.tmp.name, "mapa.html")
+        if not os.path.exists(out):
+            build_base_map().save(out)
+        self._map_url = QUrl.fromLocalFile(out)
+        self.view.load(self._map_url)
+
+    def _map_loaded(self, ok):
+        """Terminó de cargar algo en el visor: si es la página del mapa, se le mandan todas las capas."""
+        if self._map_state != "loading" or self.view.url() != self._map_url:
+            return  # un aviso (setHtml) o una carga vieja
+        if not ok:
+            self._map_state = None  # se reintenta en el próximo render_map
+            return
+        self._map_state, self._map_sent, self._map_key = "ready", {}, None
+        self.render_map()
+        if self.pass_picking and self.c_grid.isChecked():  # se estaba marcando la flecha: sigue marcando
+            self.view.page().runJavaScript("window.malezaPickPass && window.malezaPickPass();")
 
     def closeEvent(self, event):
         self.tiles.close()

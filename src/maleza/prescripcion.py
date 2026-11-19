@@ -21,7 +21,8 @@ from rasterio.transform import from_origin
 from shapely import make_valid, set_precision
 from shapely.geometry import MultiLineString, Point, box, shape
 from shapely.affinity import rotate
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
+from shapely.strtree import STRtree
 
 # unidad -> (DDI ISOBUS de dosis por área, factor de la unidad a la del DDI)
 # DDI 1: Setpoint Volume Per Area Application Rate (mm³/m²; 1 L/ha = 100). DDI 6: Setpoint Mass Per Area (mg/m²;
@@ -31,6 +32,7 @@ COLS = ["zona", "rx", "unidad", "ha", "geometry"]
 RATE_FIELD = "RATE"  # único campo del shapefile; se usó a mano en el caso de IntelliView IV (ver el doc)
 SIMPLIFY_M = 0.2  # en lote26 cambió el área menos de 1%
 MIN_PIECE_M2 = 0.01  # astillas que dejan la diferencia y los cortes
+BRIDGE_WIDTH_M = 0.5  # ancho de los puentes entre manchones del archivo de Avansys que funciona en Pro 700
 
 
 def _polygonal(g):
@@ -85,6 +87,7 @@ class Monitor:
     max_polys: int | None = None
     holes: bool = True  # False: se parten los anillos de la zona de maleza
     as_boundary: bool = False  # True: archivo para cargar como límite (solo la maleza, un registro; ver export_shapefile)
+    bridge_m: float = 0.0  # > 0: une con puentes finos los manchones separados hasta esta distancia (ver _bridge_patches)
     note: str = ""
 
 
@@ -102,7 +105,7 @@ PROFILES = {
     "arag": Monitor("ARAG Bravo 400S / Delta 80", "shp", "maps"),
     "case_pro1200": Monitor("Case IH Pro 1200 / NH IntelliView 12", "shp"),
     "case_pro700": Monitor("Case IH Pro 700 / NH IntelliView III-IV", "shp", "Shapefile", max_polys=1000,
-                           as_boundary=True,
+                           as_boundary=True, bridge_m=10.0,
                            note="Cargar como límite: copia el formato de un archivo de Avansys que funcionó así en una "
                                 "IntelliView IV. Solo lleva la zona de maleza (sin fondo) y rx = 0; la dosis no va en "
                                 "el archivo."),
@@ -241,6 +244,49 @@ def apply_cell_edits(weed, edits):
     return weed
 
 
+def _bridge(a, b, width):
+    """Franja de `width` entre los puntos más cercanos de a y b, metida un poco dentro de cada uno para que se unan."""
+    p, q = nearest_points(a, b)
+    d = p.distance(q)
+    if d < 1e-6:  # se tocan en un punto (celdas en diagonal): un cuadradito sobre el punto
+        return p.buffer(width / 2, cap_style="square")
+    ux, uy = (q.x - p.x) / d, (q.y - p.y) / d
+    e = width  # cuánto entra en cada manchón
+    seg = MultiLineString([((p.x - ux * e, p.y - uy * e), (q.x + ux * e, q.y + uy * e))])
+    return seg.buffer(width / 2, cap_style="flat")
+
+
+def _bridge_patches(weed, max_gap, width=BRIDGE_WIDTH_M):
+    """Une los manchones con puentes finos, como el archivo de Avansys que lee el Pro 700 (ver el doc): árbol de
+    distancia mínima (Kruskal) entre manchones separados menos de max_gap m; cada unión es una franja de `width` m entre
+    los puntos más cercanos. Los grupos más alejados entre sí quedan como partes separadas."""
+    parts = _parts(weed)
+    if len(parts) < 2:
+        return weed
+    tree = STRtree(parts)
+    edges = []
+    for i, a in enumerate(parts):
+        for j in tree.query(a, predicate="dwithin", distance=max_gap):
+            d = a.distance(parts[j])
+            if j > i and d < max_gap - 0.01:  # estricto: en el de Avansys quedan sin unir partes a 10,0 m justos
+                edges.append((d, i, int(j)))
+    root = list(range(len(parts)))
+
+    def find(x):
+        while root[x] != x:
+            root[x] = root[root[x]]
+            x = root[x]
+        return x
+
+    bridges = []
+    for _, i, j in sorted(edges):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            root[ri] = rj
+            bridges.append(_bridge(parts[i], parts[j], width))
+    return _polygonal(make_valid(unary_union(parts + bridges)))
+
+
 def _split_holes(poly):
     """Polígonos sin huecos que cubren lo mismo: corta en vertical por el hueco de la mediana, hasta que no queden."""
     if not poly.interiors:
@@ -301,7 +347,10 @@ def adapt_to_monitor(rx, boundary, key, unit, min_patch=0.0, grid_m=0.0, grid_he
                 pieces = [q for p in pieces for q in _split_holes(p)]
             pieces = [p for p in pieces if p.area >= MIN_PIECE_M2]
             if monitor.as_boundary and pieces:
-                pieces = [unary_union(pieces)]
+                merged = unary_union(pieces)
+                if monitor.bridge_m > 0:
+                    merged = _bridge_patches(merged, monitor.bridge_m)
+                pieces = [merged]
         rows.extend({"zona": zona, "rx": rate, "geometry": p} for p in pieces)
     out = gpd.GeoDataFrame(rows, columns=["zona", "rx", "geometry"], geometry="geometry", crs=rx.crs)
     out["unidad"] = unit
