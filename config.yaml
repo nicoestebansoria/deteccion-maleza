@@ -6,7 +6,7 @@
 #   MyDrive/weed_detection/runs/                         -> runs/   (para reusar best.pt)
 
 ui:
-  tema: gris  # grafito (gris muy oscuro, acento azul, predeterminado) | gris | claro. REDISENO_UI.md.
+  tema: grafito  # grafito (gris muy oscuro, acento azul, predeterminado) | gris | claro. REDISENO_UI.md.
                  # Se puede cambiar desde la barra superior de la app (selector "Tema"); al cambiarlo
                  # ahí, la app reescribe este valor sola (no toca el resto del archivo).
 
@@ -114,3 +114,12 @@ polygonize:
   green_min_peak: 25         # manchas tocadas por el modelo con menos verde pico se descartan (calibrado)
   green_orphan_min_peak: 40  # ídem manchas sin detección (calibrado: ninguna mancha revisada como «no» pasa)
   # valores calibrados con `maleza calibrar` + revisión manual de 192 manchas (2026-11-03)
+
+# Ortos multiespectrales (bandas con nombre Red y NIR): se detecta por NDVI, sin modelo (multiespectral.py). Usa
+# además green_speck_m2, green_close_m y green_peak_window_m de polygonize. Valores de la prueba contra las
+# etiquetas de Visconti (2026-11-19): mismo recall que el pipeline RGB. Ojo: en ortomosaico_2/3/4 el suelo da NDVI
+# ~0.24 (Visconti ~0.16), puede hacer falta otro umbral por orto.
+multiespectral:
+  ndvi_threshold: 0.30      # píxeles con NDVI mayor son vegetación
+  ndvi_min_peak: 0.30       # manchas con NDVI pico menor se descartan (subirlo baja rápido el recall: 0.50 -> 0.55)
+  ndvi_min_area_m2: 0.1     # manchas más chicas se ignoran (0.25 bajó el recall de 0.79 a 0.58)

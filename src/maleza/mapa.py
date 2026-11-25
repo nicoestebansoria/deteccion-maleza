@@ -27,6 +27,7 @@ from rasterio.warp import calculate_default_transform, reproject, transform_boun
 from rasterio.windows import Window, from_bounds
 
 from maleza.lote import perimeter_in
+from maleza.multiespectral import display_bands, is_multispectral
 
 PREVIEW_MAX_PX = 2048
 PREVIEW_WORKERS = min(8, os.cpu_count() or 1)  # más de 8 hilos no acelera (medido con los ortos reales)
@@ -143,7 +144,8 @@ class _MapBridge(MacroElement):
                         return {color: f.properties.source === "exg" ? "#ff8c00" : "#ff2d2d", weight: 1.5,
                                 fillOpacity: 0.35};
                     }, onEachFeature: tooltip([["confidence", "Confianza"], ["area_m2", "Área m²"], ["source", "Origen"],
-                                               ["metodo", "Método"], ["verde_pico", "Verde pico"]])})];
+                                               ["metodo", "Método"], ["verde_pico", "Verde pico"],
+                                               ["ndvi_pico", "NDVI pico"]])})];
                 },
                 boxes: function (data) {
                     return [L.geoJSON(data, {style: function (f) {
@@ -260,8 +262,8 @@ class _MapBridge(MacroElement):
         self.added_style, self.removed_style = json.dumps(CELL_ADDED_STYLE), json.dumps(CELL_REMOVED_STYLE)
 
 
-def _read_reduced(path, win, out_w, out_h):
-    """RGB (bandas 1-3) y máscara de datos válidos de `win`, reducidos a out_w x out_h. Lee por franjas en paralelo,
+def _read_reduced(path, win, out_w, out_h, bands=(1, 2, 3)):
+    """Tres bandas (las RGB, o las que diga `bands`) y máscara de datos válidos de `win`, reducidos a out_w x out_h. Lee por franjas en paralelo,
     cada una con su propio handle del archivo: sin overviews hay que descomprimir todo el orto igual, y GDAL lo hace en
     un solo hilo aun con GDAL_NUM_THREADS (probado). En "RGB. Px 2.5" (1 GB): ~60 s de una vez, ~6 s así."""
     sy = win.height / out_h
@@ -273,7 +275,7 @@ def _read_reduced(path, win, out_w, out_h):
             return o0, o1, None, None
         w = Window(win.col_off, win.row_off + o0 * sy, win.width, (o1 - o0) * sy)
         with rasterio.open(path) as src:
-            rgb = src.read([1, 2, 3], window=w, out_shape=(3, o1 - o0, out_w), resampling=Resampling.average)
+            rgb = src.read(list(bands), window=w, out_shape=(3, o1 - o0, out_w), resampling=Resampling.average)
             mask = src.dataset_mask(window=w, out_shape=(o1 - o0, out_w), resampling=Resampling.nearest)
         return o0, o1, rgb, mask
 
@@ -310,12 +312,11 @@ def ortho_preview(path, clip=None):
         out_w, out_h = max(1, int(win.width / scale)), max(1, int(win.height / scale))
         transform = src.window_transform(win) * Affine.scale(win.width / out_w, win.height / out_h)
         crs = src.crs
-    rgb, alpha = _read_reduced(path, win, out_w, out_h)
+        bands, per_band = display_bands(src)  # multiespectral: falso color NIR-Rojo-Verde
+    rgb, alpha = _read_reduced(path, win, out_w, out_h, bands)
     if geom is not None:
         alpha &= geometry_mask([geom], out_shape=(out_h, out_w), transform=transform, invert=True)
-    if rgb.dtype != np.uint8:  # ortos de 16 bits o float: estirar al rango 2-98%
-        lo, hi = np.percentile(rgb[rgb > 0], [2, 98]) if (rgb > 0).any() else (0, 1)
-        rgb = (np.clip((rgb - lo) / max(hi - lo, 1), 0, 1) * 255).astype(np.uint8)
+    rgb = stretch_8bit(rgb, per_band)
 
     left, bottom, right, top = array_bounds(out_h, out_w, transform)
     dst_transform, dst_w, dst_h = calculate_default_transform(crs, "EPSG:3857", out_w, out_h, left, bottom, right, top)
@@ -331,10 +332,33 @@ def ortho_preview(path, clip=None):
     return buf.getvalue(), bounds
 
 
+def stretch_8bit(rgb, per_band=False, limits=None):
+    """3 bandas a 8 bits. uint8 queda igual (salvo per_band). Ortos de 16 bits o float: estirar al rango 2-98%, de
+    las tres juntas o, con per_band (falso color multiespectral), de cada una. limits: [(lo, hi)] ya calculados."""
+    if rgb.dtype == np.uint8 and not per_band:
+        return rgb
+    if limits is None:
+        limits = stretch_limits(rgb, per_band)
+    out = np.empty(rgb.shape, np.uint8)
+    for i, (lo, hi) in enumerate(limits if per_band else limits * 3):
+        out[i] = (np.clip((rgb[i].astype(np.float32) - lo) / max(hi - lo, 1e-9), 0, 1) * 255).astype(np.uint8)
+    return out
+
+
+def stretch_limits(rgb, per_band=False):
+    """[(lo, hi)] del 2-98% de los valores > 0: uno por banda con per_band, uno solo para las tres si no."""
+    def lim(a):
+        a = a[a > 0]
+        return tuple(float(v) for v in np.percentile(a, [2, 98])) if a.size else (0.0, 1.0)
+    return [lim(b) for b in rgb] if per_band else [lim(rgb)]
+
+
 def ortho_info(path):
     with rasterio.open(path) as src:
         return {"ancho": src.width, "alto": src.height, "bandas": src.count, "dtype": src.dtypes[0],
-                "crs": str(src.crs), "res": src.res, "geografico": bool(src.crs and src.crs.is_geographic)}
+                "crs": str(src.crs), "res": src.res, "geografico": bool(src.crs and src.crs.is_geographic),
+                "multiespectral": is_multispectral(src),
+                "nombres": [d for d in src.descriptions if d and d.lower() != "alpha"]}
 
 
 def available_weights(cfg):
@@ -406,7 +430,7 @@ def rx_layer(rx):
 
 
 def polys_layer(polys):
-    return _geojson(polys, ["confidence", "area_m2", "source", "metodo", "verde_pico"])
+    return _geojson(polys, ["confidence", "area_m2", "source", "metodo", "verde_pico", "ndvi_pico"])
 
 
 def boxes_layer(boxes):

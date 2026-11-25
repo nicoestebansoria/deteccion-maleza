@@ -17,6 +17,8 @@ from rasterio.warp import calculate_default_transform
 from rasterio.windows import Window, from_bounds
 from shapely.geometry import box, shape
 
+from maleza.multiespectral import data_bands, is_multispectral
+
 DRAWN_LABEL = "Recorte manual"
 PERIMETER_FILTER = "Perímetro (*.zip *.shp *.gpkg *.geojson *.json *.kml)"
 ROWS = 1024  # el recorte se escribe por franjas de filas para no cargar todo el orto en memoria
@@ -119,21 +121,31 @@ def clipped_path(ortho_path, recorte, outputs_dir):
     return os.path.join(outputs_dir, stem, "recortes", f"{stem}__{recorte}.tif")
 
 
-def _open_rgba(path, width, height, dtype, crs, transform):
-    """GeoTIFF RGBA de salida, por bloques y comprimido."""
-    dst = rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=4, dtype=dtype, crs=crs,
-                        transform=transform, tiled=True, blockxsize=512, blockysize=512, compress="deflate",
-                        predictor=2, photometric="RGB", BIGTIFF="IF_SAFER")
-    dst.colorinterp = [ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha]
+def _open_rgba(path, width, height, dtype, crs, transform, src=None):
+    """GeoTIFF de salida, por bloques y comprimido: RGBA, o, si `src` es multiespectral, todas sus bandas de datos
+    con sus nombres (multiespectral.data_bands) y la alfa al final, para no perder el NIR."""
+    bands = data_bands(src) if src is not None else [1, 2, 3]
+    ms = src is not None and is_multispectral(src)
+    dst = rasterio.open(path, "w", driver="GTiff", width=width, height=height, count=len(bands) + 1, dtype=dtype,
+                        crs=crs, transform=transform, tiled=True, blockxsize=512, blockysize=512, compress="deflate",
+                        predictor=2, photometric="MINISBLACK" if ms else "RGB", BIGTIFF="IF_SAFER")
+    if ms:
+        dst.colorinterp = [ColorInterp.gray] * len(bands) + [ColorInterp.alpha]
+        for i, b in enumerate(bands, start=1):
+            dst.set_band_description(i, src.descriptions[b - 1])
+        dst.set_band_description(len(bands) + 1, "Alpha")
+    else:
+        dst.colorinterp = [ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha]
     return dst
 
 
-def _write_rgba(dst, rgb, keep, window):
-    """Escribe una franja: lo que no está en `keep` queda negro y transparente."""
-    rgb[:, ~keep] = 0
-    alpha = np.where(keep, np.iinfo(rgb.dtype).max if rgb.dtype.kind in "ui" else 1, 0)
-    dst.write(rgb, indexes=[1, 2, 3], window=window)
-    dst.write(alpha.astype(rgb.dtype), 4, window=window)
+def _write_rgba(dst, data, keep, window):
+    """Escribe una franja: lo que no está en `keep` queda negro y transparente. La alfa es la última banda."""
+    data[:, ~keep] = 0
+    alpha = np.where(keep, np.iinfo(data.dtype).max if data.dtype.kind in "ui" else 1, 0)
+    n = data.shape[0]
+    dst.write(data, indexes=list(range(1, n + 1)), window=window)
+    dst.write(alpha.astype(data.dtype), n + 1, window=window)
 
 
 def utm_path(ortho_path, outputs_dir):
@@ -153,10 +165,11 @@ def reproject_to_utm(ortho_path, out_path, progress=None):
         tmp = out_path + ".tmp.tif"
         with WarpedVRT(src, crs=crs, transform=transform, width=width, height=height,
                        resampling=Resampling.bilinear, add_alpha=not has_mask) as vrt, \
-                _open_rgba(tmp, width, height, src.dtypes[0], crs, transform) as dst:
+                _open_rgba(tmp, width, height, src.dtypes[0], crs, transform, src) as dst:
+            bands = data_bands(src)
             for y in range(0, height, ROWS):
                 window = Window(0, y, width, min(ROWS, height - y))
-                _write_rgba(dst, vrt.read([1, 2, 3], window=window), vrt.dataset_mask(window=window) > 0, window)
+                _write_rgba(dst, vrt.read(bands, window=window), vrt.dataset_mask(window=window) > 0, window)
                 if progress:
                     progress(y + window.height, height)
     os.replace(tmp, out_path)
@@ -176,7 +189,9 @@ def clip_ortho(ortho_path, perim, out_path, progress=None):
 
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         tmp = out_path + ".tmp.tif"
-        with _open_rgba(tmp, int(win.width), int(win.height), src.dtypes[0], src.crs, src.window_transform(win)) as dst:
+        with _open_rgba(tmp, int(win.width), int(win.height), src.dtypes[0], src.crs, src.window_transform(win),
+                        src) as dst:
+            bands = data_bands(src)
             h = int(win.height)
             has_data = False
             for y in range(0, h, ROWS):
@@ -186,7 +201,7 @@ def clip_ortho(ortho_path, perim, out_path, progress=None):
                                        invert=True)
                 keep = inside & (src.dataset_mask(window=sw) > 0)  # dentro del lote y con datos en el orto
                 has_data = has_data or bool(keep.any())
-                _write_rgba(dst, src.read([1, 2, 3], window=sw), keep, Window(0, y, win.width, rows))
+                _write_rgba(dst, src.read(bands, window=sw), keep, Window(0, y, win.width, rows))
                 if progress:
                     progress(y + rows, h)
     if not has_data:  # toca el rectángulo del orto pero cae en su parte vacía
@@ -197,11 +212,18 @@ def clip_ortho(ortho_path, perim, out_path, progress=None):
 
 
 def is_fresh(out_path, *sources):
-    """El recorte existe y es posterior a todos los archivos de origen."""
+    """El recorte existe y es posterior a todos los archivos de origen. Si el origen (el primero) es multiespectral,
+    además el recorte tiene que serlo: los hechos antes del 2026-11-19 guardaban solo 3 bandas y perdían el NIR."""
     if not os.path.exists(out_path):
         return False
     t = os.path.getmtime(out_path)
-    return all(t >= os.path.getmtime(s) for s in sources if os.path.exists(s))
+    if not all(t >= os.path.getmtime(s) for s in sources if os.path.exists(s)):
+        return False
+    first = sources[0] if sources else None
+    if first and str(first).lower().endswith((".tif", ".tiff")) and os.path.exists(first) \
+            and is_multispectral(first) and not is_multispectral(out_path):
+        return False
+    return True
 
 
 def clip_to_perimeter(gdf, geom):

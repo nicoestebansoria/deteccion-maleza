@@ -37,6 +37,7 @@ from maleza.lote import (DRAWN_LABEL, PERIMETER_FILTER, best_lot, clip_ortho, cl
 from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, PASS_PREFIX, available_weights, boxes_layer, build_base_map,
                          edits_layer, grid_layer, layer_js, lots_layer, ortho_info, ortho_js, ortho_preview,
                          pass_layer, polys_layer, rx_layer)
+from maleza.multiespectral import ndvi_components, polygonize_ndvi
 from maleza.polygonize import clip_border, green_components, ortho_footprint, polygonize_green
 from maleza.predict import detect_ortho, load_model
 from maleza.prescripcion import (DEFAULT_MONITOR, PROFILES, UNITS, adapt_to_monitor, build_prescription, cell_at,
@@ -632,7 +633,8 @@ class MainWindow(QMainWindow):
         self._map_key = None               # vista previa que muestra el mapa (al cambiar, se vuelve a encuadrar)
         self.detect_queued = None          # _preview_key con "Detectar" pedido antes de que el orto esté listo
         self._sections_opened_for = None   # orto para el que ya se abrieron las secciones 1 y 2
-        self._bands = {}                   # orto elegido -> cantidad de bandas (para habilitar Detectar antes)
+        self._bands = {}                   # orto elegido -> ortho_info (bandas, multiespectral) del archivo original
+        self.ndvi_cache = OrderedDict()    # (orto, umbral NDVI, ...) -> ndvi_components, máx. 1 (en o2 pesa ~3 GB)
         # celdas editadas a mano sobre la prescripción: (grilla, columna, fila) -> (polígono, agregada). En orden: la
         # última manda. Sobreviven a cambios de buffer, monitor o ajustes; se borran al detectar de nuevo.
         self.cell_edits = OrderedDict()
@@ -849,6 +851,7 @@ class MainWindow(QMainWindow):
         self.utm, self.clips, self._bands, self.previews, self.footprints = {}, {}, {}, {}, {}
         self._previews_pending = set()
         self.green_cache.clear()
+        self.ndvi_cache.clear()
         self.cell_edits.clear()
         self._edit_note = ""
         self._map_key = None
@@ -1036,10 +1039,10 @@ class MainWindow(QMainWindow):
         self.c_keep = QCheckBox("Conservar detecciones sin verde")
         self.c_keep.setToolTip("Detecciones sin ninguna mancha verde válida. En barbecho suelen ser falsos "
                                "positivos; activado, se poligonizan con GrabCut.")
-        sec, slay = section("Marcadas por el modelo (rojo en el mapa)", "#ff2d2d")
+        self.model_sec, slay = section("Marcadas por el modelo (rojo en el mapa)", "#ff2d2d")
         for w in (self.s_conf, self.s_peak, self.c_keep):
             slay.addWidget(w)
-        bl.addWidget(sec)
+        bl.addWidget(self.model_sec)
 
         self.c_orphans = QCheckBox("Sin detección (naranja en el mapa)")
         self.c_orphans.setChecked(True)
@@ -1053,10 +1056,26 @@ class MainWindow(QMainWindow):
                                          pc.get("green_orphan_min_peak", 40),
                                          "Sin el modelo que las confirme, las manchas de verde tenue suelen ser rastrojo. "
                                          "Más alto = menos manchas naranjas falsas (y se pierden plantas pálidas).")
-        sec, slay = section("", "#ff8c00", header=self.c_orphans)
+        self.orphan_sec, slay = section("", "#ff8c00", header=self.c_orphans)
         for w in (self.s_orphan_area, self.s_orphan_peak):
             slay.addWidget(w)
-        bl.addWidget(sec)
+        bl.addWidget(self.orphan_sec)
+
+        # orto multiespectral (multiespectral.py): manchas de NDVI, sin modelo. Reemplaza a las dos secciones de
+        # arriba y al umbral ExG (_apply_kind); el área mínima y el borde se comparten.
+        mc = self.cfg.get("multiespectral", {})
+        self.s_ndvi = FloatSlider("Umbral de vegetación (NDVI)", 0.10, 0.80, 0.01, mc.get("ndvi_threshold", 0.30),
+                                  "Píxeles con NDVI mayor cuentan como planta. Más bajo = toma plantas chicas o "
+                                  "pálidas (y más suelo o rastrojo). Si el suelo del orto da NDVI alto, subirlo.")
+        self.s_ndvi_peak = FloatSlider("NDVI mínimo de la mancha (pico)", 0.10, 0.90, 0.01,
+                                       mc.get("ndvi_min_peak", 0.30),
+                                       "Descarta manchas cuyo píxel más verde no llega a este valor. Subirlo saca "
+                                       "manchas tenues, pero también pierde plantas chicas.")
+        self.ndvi_sec, slay = section("Vegetación por NDVI (rojo en el mapa)", "#ff2d2d")
+        for w in (self.s_ndvi, self.s_ndvi_peak):
+            slay.addWidget(w)
+        bl.addWidget(self.ndvi_sec)
+        self.ndvi_sec.hide()
 
         self.s_exg = FloatSlider("Umbral de verde (ExG)", 0.0, 0.2, 0.01, pc["exg_threshold"],
                                  "Más bajo = toma verdes más pálidos (y más rastrojo). Más alto = solo verde intenso.")
@@ -1217,7 +1236,7 @@ class MainWindow(QMainWindow):
         self.clip_btn.clicked.connect(self.apply_clip)
         self.detect_btn.clicked.connect(self.detect)
         for s in (self.s_conf, self.s_exg, self.s_orphan_area, self.s_orphan_peak, self.s_peak, self.s_area,
-                  self.s_border):
+                  self.s_border, self.s_ndvi, self.s_ndvi_peak):
             s.valueChanged.connect(self._settings_changed)
         for c in (self.c_orphans, self.c_keep):
             c.toggled.connect(self._settings_changed)
@@ -1631,6 +1650,8 @@ class MainWindow(QMainWindow):
         if base and self.perim and (base, self.perim["recorte"]) not in self.clips:
             self.start_clip(base)
         self._update_clip_btn()
+        if selected:
+            self._apply_kind()
         path = self.ortho()
         if self.det and (self.det["ortho"] != path or self.det["weights"] != self.weights()):
             self.det = self.final = self.polys = None
@@ -1651,17 +1672,34 @@ class MainWindow(QMainWindow):
             return
         if self.info is None or self.info["path"] != path:
             self.show_ortho(path)
-        self.detect_btn.setEnabled(bool(self.weights()) and self.info["bandas"] >= 3)
+        self.detect_btn.setEnabled(self._can_detect(selected))
         self._refresh_sections()
         if self.detect_queued and self.detect_btn.isEnabled():  # "Detectar" se tocó antes: ahora sí
             self.detect_queued = None
             self.detect()
 
-    def _can_detect(self, selected):
-        """Hay modelo y el orto elegido es RGB (se mira el archivo original: el procesado todavía no está)."""
+    def _selected_info(self, selected):
+        """ortho_info del archivo elegido (el procesado puede no estar todavía)."""
         if selected not in self._bands:
-            self._bands[selected] = ortho_info(selected)["bandas"]
-        return bool(self.weights()) and self._bands[selected] >= 3
+            self._bands[selected] = ortho_info(selected)
+        return self._bands[selected]
+
+    def is_ms(self):
+        """El orto elegido es multiespectral: se detecta por NDVI, sin modelo."""
+        selected = self.ortho_combo.currentData()
+        return bool(selected) and self._selected_info(selected)["multiespectral"]
+
+    def _can_detect(self, selected):
+        """Multiespectral (NDVI, no necesita modelo), o RGB (3+ bandas) con modelo."""
+        info = self._selected_info(selected)
+        return info["multiespectral"] or (bool(self.weights()) and info["bandas"] >= 3)
+
+    def _apply_kind(self):
+        """Ajustes que se ven según el orto: multiespectral -> NDVI; RGB -> modelo y verde (ExG), como siempre."""
+        ms = self.is_ms()
+        for w in (self.model_sec, self.orphan_sec, self.s_exg):
+            w.setVisible(not ms)
+        self.ndvi_sec.setVisible(ms)
 
     def show_ortho(self, path):
         """Datos y avisos del orto ya listo para procesar (la copia en UTM o el recorte). Las secciones 1 y 2 las
@@ -1676,12 +1714,16 @@ class MainWindow(QMainWindow):
 
         train_res = self.cfg["predict"].get("train_resolution_m")
         msg, kind = "", "warn"
-        if info["bandas"] < 3:
+        if info["multiespectral"]:
+            msg, kind = (f"Multiespectral ({', '.join(info['nombres'])}): se detecta por NDVI, sin modelo. Toda "
+                         "vegetación cuenta como maleza (barbecho). En el mapa se ve en falso color: la vegetación "
+                         "sale roja."), "hint"
+        elif info["bandas"] < 3:
             msg, kind = "Se necesita un ortomosaico RGB (3+ bandas).", "error"
         elif info["geografico"]:
             msg = ("El CRS es geográfico (grados): las áreas en m² no van a ser correctas. "
                    "Reproyectá a UTM (ej. EPSG:32720) antes.")
-        elif train_res and abs(info["res"][0] - train_res) / train_res > 0.3:
+        elif not info["multiespectral"] and train_res and abs(info["res"][0] - train_res) / train_res > 0.3:
             msg = (f"La resolución ({info['res'][0] * 100:.1f} cm/px) difiere bastante de la de entrenamiento "
                    f"({train_res * 100:.1f} cm/px): las plantas se ven de otro tamaño y la detección puede empeorar. "
                    "Ideal: volar a la misma altura o remuestrear.")
@@ -1744,14 +1786,21 @@ class MainWindow(QMainWindow):
             return
         path, weights, cfg = self.ortho(), self.weights(), self.cfg
         perim = self.perimeter_geom(path)
+        ms, p = self.is_ms(), self.params()
         for w in (self.detect_btn, self.weights_combo, self.ortho_combo, self.lots_combo, self.clip_btn):
             w.setEnabled(False)
         self.progress.setValue(0)
-        self.progress.setFormat("Cargando modelo…")
+        self.progress.setFormat("Leyendo bandas y calculando NDVI…" if ms else "Cargando modelo…")
         self.progress.show()
         self._refresh_sections()
 
         def job(emit):
+            if ms:  # sin modelo: las manchas de NDVI se calculan acá (con progreso) y quedan en la caché
+                self.ndvi(path, p["mc"], p["pc"], emit)
+                with rasterio.open(path) as src:
+                    crs = src.crs
+                raw = gpd.GeoDataFrame({"confidence": [], "source": []}, geometry=[], crs=crs)
+                return {"ortho": path, "weights": weights, "raw": raw, "n_raw": 0, "perimeter": perim, "ms": True}
             if weights not in self.models:
                 self.models[weights] = load_model(weights)
             gdf, n_raw = detect_ortho(self.models[weights], path, cfg, conf=cfg["predict"]["review_conf_min"],
@@ -1761,7 +1810,7 @@ class MainWindow(QMainWindow):
         def progress(d, t):
             self.progress.setMaximum(t)
             self.progress.setValue(d)
-            self.progress.setFormat(f"Detectando… tile {d}/{t}")
+            self.progress.setFormat(f"Calculando NDVI… fila {d}/{t}" if ms else f"Detectando… tile {d}/{t}")
 
         def end():
             self.progress.hide()
@@ -1818,8 +1867,18 @@ class MainWindow(QMainWindow):
                   green_orphan_min_m2=self.s_orphan_area.value(), green_min_peak=self.s_peak.value(),
                   green_orphan_min_peak=self.s_orphan_peak.value(), border_exclude_m=self.s_border.value(),
                   green_min_area_m2=self.s_area.value())
-        return {"conf": self.s_conf.value(), "pc": pc, "orphans": self.c_orphans.isChecked(),
+        mc = dict(self.cfg.get("multiespectral", {}), ndvi_threshold=self.s_ndvi.value(),
+                  ndvi_min_peak=self.s_ndvi_peak.value(), ndvi_min_area_m2=self.s_area.value())
+        return {"conf": self.s_conf.value(), "pc": pc, "mc": mc, "orphans": self.c_orphans.isChecked(),
                 "keep": self.c_keep.isChecked()}
+
+    def ndvi(self, path, mc, pc, progress=None):
+        """Manchas de NDVI (multiespectral.ndvi_components), en caché: el pico y el área mínima no la invalidan."""
+        key = (path, mc["ndvi_threshold"], pc["green_close_m"], pc.get("green_speck_m2"), pc.get("green_peak_window_m"))
+        if key not in self.ndvi_cache:
+            self.ndvi_cache.clear()  # una sola entrada: en ortos grandes ocupa varios GB
+            self.ndvi_cache[key] = ndvi_components(path, mc, pc, progress)
+        return self.ndvi_cache[key]
 
     def green(self, path, pc):
         key = (path, pc["exg_threshold"], pc["green_resolution_m"], pc["green_close_m"], pc.get("green_speck_m2"),
@@ -1848,9 +1907,12 @@ class MainWindow(QMainWindow):
             final = det["raw"][det["raw"]["confidence"] >= p["conf"]].reset_index(drop=True)
             if det.get("perimeter") is not None:  # el orto ya está recortado; esto deja el borde exacto del lote
                 final = clip_to_perimeter(final, det["perimeter"])
-            comps = self.green(det["ortho"], p["pc"])
-            polys = polygonize_green(final, det["ortho"], dict(cfg, polygonize=p["pc"]), components=comps,
-                                     include_orphans=p["orphans"], keep_no_green=p["keep"])
+            if det.get("ms"):  # multiespectral: manchas de NDVI, sin modelo
+                polys = polygonize_ndvi(self.ndvi(det["ortho"], p["mc"], p["pc"]), p["mc"], det["raw"].crs)
+            else:
+                comps = self.green(det["ortho"], p["pc"])
+                polys = polygonize_green(final, det["ortho"], dict(cfg, polygonize=p["pc"]), components=comps,
+                                         include_orphans=p["orphans"], keep_no_green=p["keep"])
             if p["pc"]["border_exclude_m"] > 0:
                 if det["ortho"] not in self.footprints:
                     self.footprints[det["ortho"]] = ortho_footprint(det["ortho"])
@@ -1896,6 +1958,10 @@ class MainWindow(QMainWindow):
         self.cards["total"].setToolTip("Perímetro del lote cargado o, sin perímetro, el área con datos del orto.")
         for k in ("weed", "clean", "pct"):
             self.cards[k].setToolTip(f"Calculado con: {origen}.")
+        if self.det.get("ms"):
+            self.status.setText(f"Hectáreas con malezas según: {origen}.\n{n} manchas de vegetación por NDVI "
+                                "(orto multiespectral, sin modelo).")
+            return
         self.status.setText(f"Hectáreas con malezas según: {origen}.\n{n} polígonos de {len(self.final)} "
                             f"detecciones con confianza ≥ {self.applied_conf:.2f} (de {len(self.det['raw'])} crudas)")
 

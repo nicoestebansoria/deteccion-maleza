@@ -18,6 +18,9 @@ from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform_bounds
 
+from maleza.mapa import stretch_8bit, stretch_limits
+from maleza.multiespectral import display_bands
+
 TILE = 256
 ORIGIN = math.pi * 6378137  # medio ancho del mundo en Web Mercator (m)
 
@@ -30,7 +33,7 @@ def tile_bounds(z, x, y):
 
 class TileServer:
     def __init__(self):
-        self.orthos = {}  # clave -> {"path", "bounds" (3857), "res" (m/px), "stretch"}
+        self.orthos = {}  # clave -> {"path", "bounds" (3857), "res" (m/px), "bands", "per_band", "stretch"}
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -73,12 +76,12 @@ class TileServer:
                 bounds = transform_bounds(src.crs, "EPSG:3857", *src.bounds)
                 # resolución en metros sobre el terreno (en ortos geográficos se aproxima desde grados)
                 res = src.res[0] * (111_320 if src.crs.is_geographic else 1)
+                bands, per_band = display_bands(src)  # multiespectral: falso color NIR-Rojo-Verde
                 stretch = None
-                if src.dtypes[0] != "uint8":  # 16 bits: estirar al rango 2-98% (igual que la vista previa)
-                    sample = src.read([1, 2, 3], out_shape=(3, 512, 512))
-                    lo, hi = np.percentile(sample[sample > 0], [2, 98]) if (sample > 0).any() else (0, 1)
-                    stretch = (float(lo), float(hi))
-            self.orthos[key] = {"path": path, "bounds": bounds, "res": res, "stretch": stretch}
+                if src.dtypes[0] != "uint8" or per_band:  # estirar al rango 2-98% (igual que la vista previa)
+                    stretch = stretch_limits(src.read(bands, out_shape=(3, 512, 512)), per_band)
+            self.orthos[key] = {"path": path, "bounds": bounds, "res": res, "bands": bands, "per_band": per_band,
+                                "stretch": stretch}
         o = self.orthos[key]
         lat = math.degrees(math.atan(math.sinh(((o["bounds"][1] + o["bounds"][3]) / 2) / ORIGIN)))
         # primer zoom cuyo píxel en el terreno es igual o más chico que el del orto
@@ -103,12 +106,12 @@ class TileServer:
             alpha = vrt.dataset_mask()
             if not alpha.any():
                 return None
-            rgb = np.moveaxis(vrt.read([1, 2, 3]), 0, -1)
+            rgb = vrt.read(o["bands"])
         if o["stretch"]:
-            lo, hi = o["stretch"]
-            rgb = (np.clip((rgb - lo) / max(hi - lo, 1), 0, 1) * 255).astype(np.uint8)
+            rgb = stretch_8bit(rgb, o["per_band"], o["stretch"])
         buf = io.BytesIO()
-        Image.fromarray(np.dstack([rgb.astype(np.uint8), alpha])).save(buf, format="WEBP", quality=88)
+        Image.fromarray(np.dstack([np.moveaxis(rgb.astype(np.uint8), 0, -1), alpha])).save(buf, format="WEBP",
+                                                                                             quality=88)
         return buf.getvalue()
 
     def close(self):

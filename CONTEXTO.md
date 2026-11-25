@@ -1,6 +1,6 @@
 # Contexto del proyecto (para retomar)
 
-Última actualización: 2026-11-19 (mapa sin recargas y en canvas; ediciones de celdas aplicadas al exportar).
+Última actualización: 2026-11-19 (detección por NDVI para ortos multiespectrales; mapa sin recargas).
 
 ## Qué es
 
@@ -87,6 +87,47 @@ después de este arreglo puntual — haría falta reabrirla para confirmarlo a o
   de lado), pero hay 108 cajas que encierran un manchón entero, de más de 5 m y hasta 51 m. Por eso
   el modelo detecta los manchones grandes en partes. Pendiente: unificar el criterio de etiquetado.
 
+## Multiespectral (2026-11-19)
+
+- Uso previsto por el usuario: detección **verde sobre verde** (maleza en cultivo). El NDVI se usa **solo en
+  vuelos multiespectrales**; los vuelos RGB siguen con el método actual (pedido del usuario, 2026-11-19).
+- Ortos: ortomosaico_2/3/4 (`Desktop/Deteccion de malezas/ortomosaicos`; Green, Red, Red edge, NIR, Alpha;
+  float32; ~4.5 cm; EPSG:32721) y el de ODM de Visconti (`Desktop/Vuelos Dron/Task-of-2026-06-17T141614987Z-
+  orthophoto.tif`; Red, Green, NIR, RedEdge; uint16; 5 cm; EPSG:32720; mismo vuelo y campo que
+  `viscon-rgb`). Los cuatro son barbecho/rastrojo: **ninguno tiene cultivo**. Para verde sobre verde falta un
+  vuelo multiespectral sobre un lote sembrado, y etiquetarlo.
+- En o2/o3/o4 el suelo da NDVI ~0.23-0.25 (en Visconti 0.15-0.17) y los valores son muy bajos (mediana ~0.002):
+  probable calibración radiométrica distinta. Un umbral fijo de NDVI puede no servir entre ortos.
+- Prueba en Visconti contra las 936 cajas de `data/labels` llevadas por coordenadas (recall = la caja tiene al
+  menos 0.01 m² detectados; no es el criterio de `maleza calibrar`). Alineación global MS vs RGB: 0 m medido a
+  0.25 m, pero en los recortes varias plantas quedan ~0.5 m al lado de la mancha: puede haber desfasajes locales.
+  - Polígonos RGB guardados (`outputs/viscon.../malezas_poligonos.gpkg`): recall 0.79, 1676 manchas fuera de
+    etiquetas.
+  - NDVI con la limpieza de `green_components` (motas 0.04 m², cierre 0.3 m), sin modelo: NDVI > 0.30, pico >=
+    0.30, área >= 0.1 m² → recall 0.79 y 1624 manchas fuera de etiquetas. Subir el área mínima a 0.25 m² baja el
+    recall a 0.58 y el pico a 0.50 lo baja a 0.55: en el MS las malezas quedan chicas.
+  - Lo de fuera de etiquetas: casi todo el **área** son franjas de borde del campo (cientos a miles de m²), que
+    hay que cortar con el perímetro como hace la app. Las manchas chicas con pico >= 0.50 son en su mayoría
+    plantas reales sin etiquetar; entre 0.45 y 0.50 hay de todo.
+- Scripts de la prueba: en el scratchpad de la sesión (no en el repo).
+- **En la app (2026-11-19, a pedido del usuario):** `multiespectral.py`. Un orto es multiespectral si sus bandas
+  se llaman Red y NIR (`is_multispectral`, por la descripción de la banda). Entonces:
+  - "Detectar" no usa el modelo: `ndvi_components` (NDVI > `multiespectral.ndvi_threshold`, motas, cierre de
+    0.3 m) y `polygonize_ndvi` (área >= `ndvi_min_area_m2`, pico >= `ndvi_min_peak`). Polígonos con source
+    "ndvi" (rojo en el mapa). Ajustes: "Umbral de vegetación (NDVI)" y "NDVI mínimo de la mancha"; se ocultan los
+    del modelo, los de sin detección y el ExG (`MainWindow._apply_kind`). Área mínima y borde se comparten.
+  - Recorte y copia en UTM conservan todas las bandas con sus nombres (`lote._open_rgba` con `src`,
+    `data_bands`); antes guardaban solo las 3 primeras y se perdía el NIR. `is_fresh` descarta un recorte viejo de 3
+    bandas de un orto multiespectral. Los RGB se escriben igual que antes.
+  - Mapa: falso color NIR-Rojo-Verde, estirado por banda (`display_bands`, `mapa.stretch_8bit`), en la vista
+    previa y en las teselas. La vegetación sale roja.
+  - Memoria: NDVI en int16 y lectura por bloques. Borrar las motas sobre el orto entero llegaba a 17 GB en
+    ortomosaico_4 (OpenCV con millones de motas); por franjas con margen (`_remove_specks`) da el mismo resultado
+    píxel a píxel y el pico bajó a 4.8 GB. ortomosaico_4 entero: 100 s. Visconti entero: 25 s, 2457 manchas.
+  - ortomosaico_4 entero da 8.3 ha: casi todo es la vegetación de los bordes y de la esquina sudeste (NDVI alto
+    real); el interior del lote está por debajo de 0.30. Recortar por el perímetro del lote.
+  - Pendiente: probarlo en la app con el usuario, y con cultivo (verde sobre verde) el NDVI solo no alcanza.
+
 ## Pipeline actual de la app
 
 Ventana Qt: panel izquierdo con pestaña Detección y mapa Leaflet (armado con folium) en un QWebEngineView a la
@@ -166,8 +207,7 @@ chicos.
      WarpedVRT y lo leía dos veces: 139 s en Lote26, 146 s en RGB Px 5; ahora 1-2 s, y 6 s en RGB Px 2.5 (1 GB).
      Los ortos reales no tienen overviews, así que igual hay que descomprimir todo; `GDAL_NUM_THREADS` no
      ayuda en lecturas reducidas (probado), las franjas en paralelo sí. Con `clip=` lee solo la ventana del lote.
-     ortomosaico_2/3/4 son multiespectrales (5 bandas float32): la vista sale negra, igual que antes (la app es
-     para RGB).
+     Los ortos multiespectrales se muestran en falso color (ver "Multiespectral").
    - El mapa muestra los polígonos (las cajas se prenden con un checkbox o el selector de capas). El orto se reproyecta
      a EPSG:3857 con WarpedVRT; sin eso quedaba corrido hasta 12 m.
    - El botón de exportar polígonos (GPKG/GeoJSON/SHP) se sacó de la app a pedido del usuario (2026-11-08);
@@ -298,5 +338,5 @@ manchones gigantes). Tabla en `outputs/<orto>/calibracion.csv`; detecciones crud
 - Unificar el criterio de etiquetado y reentrenar partiendo de v4 (fine-tuning).
 - `predict.conf` está en 0.35. El usuario prefería umbrales bajos; podría bajarse a 0.1.
 - Filtro opcional para excluir la franja verde del borde del lote o del ortomosaico.
-- Probar otros ortomosaicos (o2, o3, o4 en `config.yaml`) y ortomosaicos con cultivo, donde
-  "todo lo verde es maleza" deja de valer.
+- Ortomosaicos con cultivo, donde "todo lo verde es maleza" deja de valer: hace falta un vuelo (multiespectral,
+  para el uso que planea el usuario) sobre un lote sembrado, y etiquetarlo.

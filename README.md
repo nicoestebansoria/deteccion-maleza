@@ -56,6 +56,10 @@ El mapa usa Leaflet y el satélite de Esri, así que necesita internet para el f
      otro recorte descarta la detección anterior. **Quitar** vuelve al orto completo.
 2. **Detección:** corre el modelo con un umbral bajo (`review_conf_min`), así después se puede
    filtrar por confianza sin volver a detectar.
+   - **Ortos multiespectrales** (bandas con nombre Red y NIR, p. ej. DJI Mavic 3M con DJI Terra u ODM): no se usa
+     el modelo. Se marcan las manchas de vegetación por NDVI (sección `multiespectral` de `config.yaml`) y en
+     Ajustes aparecen "Umbral de vegetación (NDVI)" y "NDVI mínimo de la mancha" en lugar de los del modelo. El mapa
+     muestra el orto en falso color (la vegetación sale roja). Recorte, prescripción y exportación son iguales.
 3. **Resultado:** el mapa muestra directamente los polígonos, que combinan el modelo con el índice
    de verde (ExG):
    - Cada detección toma la mancha verde completa que toca, y las detecciones que caen sobre la
