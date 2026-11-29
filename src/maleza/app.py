@@ -622,7 +622,8 @@ class MainWindow(QMainWindow):
         self._tasks = set()
         self._session = 0                  # sube con "Empezar de cero": descarta lo que termine de antes (run)
         self.models = {}
-        self.tiles = TileServer()          # orto a resolución completa en el mapa al acercarse
+        # orto a resolución completa en el mapa al acercarse; overviews (vista rápida de lejos) en outputs/_vista_mapa
+        self.tiles = TileServer(os.path.join(self.cfg["paths"]["outputs_dir"], "_vista_mapa"))
         self.footprints = {}               # orto -> polígono del área con datos (para excluir el borde)
         self.green_cache = OrderedDict()   # (orto, umbral, res, cierre, motas, ventana pico) -> green_components, máx. 2
         # (orto elegido, recorte o None) -> (data URI de la vista previa, bounds). Se arma del archivo que eligió el
@@ -2285,7 +2286,7 @@ class MainWindow(QMainWindow):
         url, bounds = self.previews[key]
         fit = key != self._map_key
         self._map_key = key
-        # teselas a resolución completa (desde zoom 18): el orto recortado si ya está; si no, el entero (o el original
+        # teselas a resolución completa al acercarse: el orto recortado si ya está; si no, el entero (o el original
         # en grados mientras se reproyecta)
         path = self.ortho() or self.base_ortho() or key[0]
         if self.pass_line:  # flecha de otro campo: no sirve para este orto

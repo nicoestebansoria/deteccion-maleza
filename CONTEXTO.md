@@ -204,9 +204,17 @@ chicos.
    - Todos los ajustes son sliders visibles. Los polígonos se recalculan solos; la máscara de verde
      se cachea (2 entradas) por orto + umbral + resolución + cierre.
    - Orto en el mapa: de lejos, una vista previa WebP de 2048 px (~35 cm/px) mandada como data URI (`mapa.ortho_js`); desde
-     zoom 18, teselas a resolución completa de `tiles.TileServer` (servidor HTTP local en 127.0.0.1,
-     puerto aleatorio, lee el .tif con WarpedVRT a EPSG:3857). Ambas en un panel propio debajo de los
-     polígonos. Una pantalla en zoom 21 carga en ~0.5 s.
+     el zoom en que la vista previa se ve borrosa (`min_zoom`, ~19), teselas a resolución completa de `tiles.TileServer`
+     (servidor HTTP local en 127.0.0.1, puerto aleatorio). Ambas en un panel propio debajo de los polígonos.
+   - Teselas rápidas (2026-11-29, etapa 1 del plan de fluidez del mapa): los ortos no traen overviews y sin ellas una
+     tesela alejada promediaba millones de píxeles (z18: 0.4-1.2 s por tesela). Ahora `register` arma en segundo plano un
+     VRT + .ovr en `outputs/_vista_mapa/` (clave = ruta + tamaño + fecha; el orto no se toca; 3-9 s, ~1/3 del orto), cada
+     tesela se lee ya reducida con `out_shape` (usa las overviews; el WarpedVRT de antes no) y se reproyecta solo esa
+     imagen chica, y hay caché LRU en memoria (256 MB). Con los recortes del Lote 28 y de mi_lote_ortomosaico3: z16 de
+     575-2544 ms a 15-18 ms por tesela, z18 de 364-1041 a ~50 ms, z22 igual (~30 ms). Diferencia de color media con la
+     versión anterior 2-7/255 (a ojo iguales). En la app, una pantalla de 35 teselas en z19 o z21: 0.7-0.8 s.
+     `outputs/_vista_mapa/` no se limpia sola: se puede borrar entera, se rearma al abrir cada orto.
+     Etapas siguientes propuestas: MapLibre GL en lugar de Leaflet, rediseño de la interfaz, instaladores por SO.
    - `mapa.ortho_preview` (reescrita 2026-11-17): lee el orto ya reducido, por franjas en 8 hilos
      (`_read_reduced`), y reproyecta a EPSG:3857 solo esa imagen chica. Antes reproyectaba el orto entero con
      WarpedVRT y lo leía dos veces: 139 s en Lote26, 146 s en RGB Px 5; ahora 1-2 s, y 6 s en RGB Px 2.5 (1 GB).

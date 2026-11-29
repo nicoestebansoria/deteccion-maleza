@@ -177,13 +177,14 @@ class _MapBridge(MacroElement):
                     listIt(k, has);
                     reorder();
                 },
-                // vista previa (data URI) y teselas a resolución completa desde el zoom 18; fit: encuadrar el orto
+                // vista previa (data URI) y teselas a resolución completa desde o.min_zoom; fit: encuadrar el orto
                 setOrtho: function (o, fit) {
                     var b = L.latLngBounds([[o.bounds[1], o.bounds[0]], [o.bounds[3], o.bounds[2]]]);
                     groups.orto.clearLayers();
                     groups.orto.addLayer(L.imageOverlay(o.url, b, {pane: "orto"}));
-                    if (o.tiles) groups.orto.addLayer(L.tileLayer(o.tiles, {pane: "orto", minZoom: 18, maxZoom: 24,
-                        maxNativeZoom: o.native_zoom, bounds: b, attribution: "Ortomosaico"}));
+                    if (o.tiles) groups.orto.addLayer(L.tileLayer(o.tiles, {pane: "orto", minZoom: o.min_zoom,
+                        maxZoom: 24, maxNativeZoom: o.native_zoom, bounds: b, attribution: "Ortomosaico",
+                        keepBuffer: 4}));
                     listIt("orto", true);
                     if (fit) map.fitBounds(b);
                 },
@@ -387,10 +388,10 @@ def build_base_map():
 
 
 def ortho_js(preview_url, bounds, tiles=None, fit=False):
-    """preview_url: data URI de ortho_preview; bounds: (w, s, e, n) en WGS84; tiles: (url XYZ, zoom nativo) de
-    tiles.TileServer, para ver el orto a resolución completa desde el zoom 18; fit: encuadrar el orto."""
+    """preview_url: data URI de ortho_preview; bounds: (w, s, e, n) en WGS84; tiles: (url XYZ, zoom nativo, zoom
+    mínimo) de tiles.TileServer.register, para ver el orto a resolución completa al acercarse; fit: encuadrar el orto."""
     o = {"url": preview_url, "bounds": list(bounds), "tiles": tiles[0] if tiles else None,
-         "native_zoom": tiles[1] if tiles else None}
+         "native_zoom": tiles[1] if tiles else None, "min_zoom": tiles[2] if tiles else None}
     return f"window.maleza.setOrtho({json.dumps(o)}, {'true' if fit else 'false'});"
 
 
