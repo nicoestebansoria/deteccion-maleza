@@ -167,6 +167,8 @@
             coordinates: [[data.a[1], data.a[0]], [data.b[1], data.b[0]]]}} : data;
         map.getSource(k).setData(geo);
         has[k] = present;
+        if (k === "polys") legendInfo.polys = keysOf(present ? data : null, "source");
+        if (k === "rx") legendInfo.rx = keysOf(present ? data : null, "zona");
         setMarkers(k, present && BUILD_MARKERS[k] ? BUILD_MARKERS[k](data) : []);
         applyVisibility(k);
         refreshControl();
@@ -206,8 +208,9 @@
     var ctl = document.createElement("div");
     ctl.className = "maplibregl-ctrl maplibregl-ctrl-group capas";
     ctl.innerHTML = '<button type="button" title="Capas" class="capas-btn">' +
-        '<svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M12 3 2 8.5l10 5.5 10-5.5L12 3Zm' +
-        '0 13.2L4.3 12 2 13.3 12 19l10-5.7-2.3-1.3L12 16.2Z"/></svg></button><div class="capas-lista"></div>';
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 8.5l10 5.5 10-5.5L12 3Z"/>' +
+        '<path d="M2 15.5 12 21l10-5.5"/></svg><span>Capas</span></button><div class="capas-lista"></div>';
     var lista = ctl.querySelector(".capas-lista");
     map.addControl({onAdd: function () { return ctl; }, onRemove: function () {}}, "top-right");
     ctl.addEventListener("mouseenter", function () { ctl.classList.add("abierto"); });
@@ -221,6 +224,7 @@
                                   "> " + NAMES[k] + "</label>");
         });
         lista.innerHTML = rows.join("");
+        refreshLegend();
     }
     lista.addEventListener("change", function (e) {
         var k = e.target.getAttribute("data-k");
@@ -230,8 +234,52 @@
         } else {
             visible[k] = e.target.checked;
             applyVisibility(k);
+            refreshLegend();
         }
     });
+
+    // ---------- leyenda (abajo a la izquierda): muestras de color de lo que hay en el mapa ----------
+    // Reemplaza el texto "Rojo: detectado por el modelo · Naranja: …" de la barra de resultados (etapa 3, 2026-11-29).
+    // La casilla de las cajas avisa a la app (CFG.boxes_prefix), que la mantiene como c_boxes y llama a showBoxes.
+    var legendInfo = {polys: {}, rx: {}};
+    var legend = document.createElement("div");
+    legend.className = "leyenda";
+    box.appendChild(legend);
+    function legendItem(color, kind, text) {
+        var sw = kind === "line" ? '<span class="sw-line" style="background:' + color + '"></span>'
+               : kind === "outline" ? '<span class="sw" style="border-color:' + color + '"></span>'
+               : '<span class="sw" style="border-color:' + color + ';background:' + color + '73"></span>';
+        return '<div class="leyenda-item">' + sw + esc(text) + "</div>";
+    }
+    function refreshLegend() {
+        var rows = [], p = legendInfo.polys, z = legendInfo.rx;
+        if (has.rx && visible.rx) {
+            if (z.maleza) rows.push(legendItem("#b000ff", "fill", "Zona con maleza"));
+            if (z.fondo) rows.push(legendItem("#2e7d32", "fill", "Fondo"));
+        }
+        if (has.polys && visible.polys) {
+            if (p.modelo || p.manual) rows.push(legendItem("#ff2d2d", "fill", "Detectado por el modelo"));
+            if (p.ndvi) rows.push(legendItem("#ff2d2d", "fill", "Vegetación por NDVI"));
+            if (p.exg) rows.push(legendItem("#ff8c00", "fill", "Verde sin detección"));
+        }
+        if (has.lots && visible.lots) rows.push(legendItem("#00e5ff", "outline", "Perímetro del lote"));
+        if (has.pass && visible.pass) rows.push(legendItem(CFG.pass_color, "line", "Dirección de la pasada"));
+        if (has.boxes) rows.push('<label class="leyenda-cajas"><input type="checkbox"' + (visible.boxes ? " checked" : "") +
+                                 "> Mostrar cajas del modelo</label>");
+        legend.innerHTML = rows.length ? '<div class="leyenda-titulo">Leyenda</div>' + rows.join("") : "";
+        legend.style.display = rows.length ? "flex" : "none";
+    }
+    legend.addEventListener("change", function (e) {
+        visible.boxes = e.target.checked;
+        applyVisibility("boxes");
+        refreshControl();
+        console.log(CFG.boxes_prefix + (e.target.checked ? "1" : "0"));
+    });
+    function keysOf(data, prop) {
+        var out = {};
+        (data && data.features || []).forEach(function (f) { out[f.properties[prop]] = true; });
+        return out;
+    }
 
     // ---------- tooltip al pasar el mouse ----------
     var TIPS = {

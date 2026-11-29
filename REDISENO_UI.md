@@ -362,3 +362,44 @@ cambios, así que el primer ítem queda pendiente de esa prueba.
 - Daltonismo: paleta Okabe & Ito (2008).
 - Mostrar lo avanzado bajo demanda y límites del asistente paso a paso: Nielsen Norman Group,
   *Progressive Disclosure* y *Wizards*. Es recomendación de expertos, no resultado de experimentos controlados.
+
+## 8. Etapa 3: pulido "profesional" (2026-11-29)
+
+El usuario seguía viendo la app poco profesional (además del mapa trabado, resuelto en las etapas 1 y 2). Se
+armaron dos maquetas en un lienzo de Claude Design («Rediseño app malezas — etapa 3»): **A · Refinada** (misma
+estructura, pulida) y **B · Mapa protagonista** (paneles flotando sobre el mapa). El usuario eligió **A**. Se mantuvo el
+tema grafito con acento azul de la sección 0. Cambios (todos de UI; la lógica, los nombres de widgets y los valores
+no cambiaron):
+
+- **Tipografía Inter** (`assets/fonts/Inter.ttf`, SIL OFL, licencia al lado), cargada en `main()` y embebida en la
+  página del mapa: la misma letra en Windows, Mac y Linux. Con Inter, los dígitos tabulares (`tnum`) de las tarjetas
+  ya no se comen el punto decimal (lo que pasaba con Segoe UI, sección 5 paso 6).
+- **Íconos** propios en SVG (`iconos.py`), pintados con los colores del tema y repintados al cambiarlo (`_apply_icons`).
+- **Barra superior**: chip con el orto abierto (nombre · resolución · tamaño · CRS, antes una fila en el paso 1),
+  botón «Abrir ortomosaico» (`open_btn`) y menú de configuración (engranaje) con Tema y «Empezar de cero» (antes un
+  combo de tema en la barra y un botón ancho en el pie). `ortho_combo` sigue siendo la fuente de verdad, oculto.
+- **Pantalla de inicio** sin orto (`right_stack` página 0): abrir, arrastrar un .tif a la ventana (`dropEvent`; el
+  mapa no acepta drops para no navegar al archivo) y **recientes** (QSettings `recientes`, los últimos 5 que existen).
+- **Pasos**: una línea de resumen debajo del título (`Section.set_summary`: «1146 detecciones · modelo v4», «751
+  polígonos», «506 zonas»), borde del acento en el paso abierto, badge solo para «Sin aplicar» y «Generada».
+- **Ajustes**: rótulos que dicen qué hacen («Intensidad de verde mínima»; el «pico 2G−R−B» pasó al tooltip), unidad
+  en el valor (recuadro `valueChip`), muestra de color en el título del grupo en vez de la franja lateral, e
+  interruptor (`QCheckBox#switch`) para «Verde sin detección».
+- **Pie**: «● Cambios sin aplicar» + «Aplicar ajustes» a la derecha.
+- **Resultados**: cuatro tarjetas del mismo ancho, número grande + unidad chica, barra de proporción en «A aplicar»;
+  «Con malezas» pasa a «Zona de aplicación» con la prescripción generada. Lo técnico («751 polígonos de 1146
+  detecciones…», «Hectáreas según…») va en una línea de estado debajo del mapa.
+- **Mapa**: controles oscuros, botón «Capas» con texto y una **leyenda** con muestras de color de lo que hay en el mapa,
+  con la casilla «Mostrar cajas del modelo» (avisa a la app con `CAJAS:`; `c_boxes` queda oculta salvo con el mapa de
+  respaldo de Leaflet, que no tiene leyenda).
+- **Prescripción** en tres bloques: Zonas (margen, interruptor de grilla, tamaño, pasada), Dosis (filas con muestra de
+  color, campo y hectáreas; reemplazan la QTableWidget con los campos cortados, `rx_table` queda como `_DoseTable` con
+  la misma API) con la unidad al lado del título, y Monitor (combo + nota en un recuadro). «Agrandar manchones chicos»
+  es un interruptor y sus tres ajustes se ven solo prendido (ocultos conservan el valor). «Generar» y «Exportar…» en
+  una fila.
+- Panel izquierdo de 420 px (mínimo 400): con 380 los controles de la derecha se cortaban al aparecer el scroll.
+
+Probado en la app real con el recorte del Lote 28: capturas en grafito y claro, la prueba de punta a punta del mapa
+(detección, tooltip, cajas, flecha, prescripción, edición de celda, recorte dibujado, sin errores de JS, 60 cuadros/s)
+y una prueba de las interacciones nuevas (soltar un .tif, leyenda → cajas, tema desde el menú, empezar de cero,
+recientes). No se probó el tema «gris» con capturas ni una pantalla chica (< 1366 px de ancho).

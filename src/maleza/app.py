@@ -21,20 +21,22 @@ import torch  # noqa: F401
 import geopandas as gpd
 import rasterio
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QPalette
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from shapely.geometry import Point
 from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QButtonGroup,
-                               QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QScrollBar,
-                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
-                               QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                               QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QScrollBar,
+                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
+                               QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider,
+                               QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QToolButton, QVBoxLayout, QWidget)
 
+from maleza import iconos
 from maleza import review as rv
 from maleza.lote import (DRAWN_LABEL, PERIMETER_FILTER, best_lot, clip_ortho, clip_to_perimeter, clipped_path,
                          drawn_lot, is_fresh, lot_perimeter, perimeter_in, read_lots, reproject_to_utm, utm_path)
-from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, NO_WEBGL, PASS_PREFIX, available_weights, boxes_layer,
+from maleza.mapa import (BOXES_PREFIX, CELL_PREFIX, DRAWN_PREFIX, NO_WEBGL, PASS_PREFIX, available_weights, boxes_layer,
                          build_leaflet_map, build_map_page, edits_layer, grid_layer, layer_js, lots_layer, ortho_info,
                          ortho_js, ortho_preview, pass_layer, polys_layer, rx_layer)
 from maleza.multiespectral import ndvi_components, polygonize_ndvi
@@ -48,6 +50,12 @@ from maleza.train import launch_training, run_status
 
 RUNS_REFRESH_MS = 30_000     # refresco del estado de los entrenamientos
 LOGO_PATH = Path(__file__).parent / "assets" / "logo.svg"  # ícono de la ventana y de la barra superior
+# Inter (SIL OFL 1.1, licencia al lado): la misma letra en Windows, Mac y Linux (etapa 3 del rediseño, 2026-11-29)
+FONT_PATH = Path(__file__).parent / "assets" / "fonts" / "Inter.ttf"
+FONT_FAMILY = "Inter"
+# colores de las capas del mapa (mapa.js), repetidos en las muestras de la interfaz: si cambian allá, cambiar acá
+LAYER_COLORS = {"modelo": "#ff2d2d", "exg": "#ff8c00", "rx": "#b000ff", "fondo": "#2e7d32"}
+RECENT_MAX = 5  # ortomosaicos recientes en la pantalla de inicio
 
 # ---------- tema (REDISENO_UI.md, paso 1: tokens + QSS + QPalette) ----------
 #
@@ -118,6 +126,20 @@ def _check_svg_path(color):
     return path.replace("\\", "/")
 
 
+def _switch_svg_path(on, track, knob):
+    """Interruptor (QCheckBox#switch): como la tilde, Qt solo lo dibuja desde un archivo (ver _check_svg_path)."""
+    name = f"maleza_switch_{'on' if on else 'off'}_{track.lstrip('#')}_{knob.lstrip('#')}.svg"
+    path = os.path.join(tempfile.gettempdir(), name)
+    if not os.path.exists(path):
+        cx = 25 if on else 9
+        svg = (f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 34 18'>"
+               f"<rect x='0.5' y='0.5' width='33' height='17' rx='8.5' fill='{track}'/>"
+               f"<circle cx='{cx}' cy='9' r='6.5' fill='{knob}'/></svg>")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(svg)
+    return path.replace("\\", "/")
+
+
 def build_palette(t):
     """QPalette para los widgets que el QSS no cubre del todo (popups, QMessageBox, scrollbars nativos)."""
     p = QPalette()
@@ -140,7 +162,7 @@ def build_qss(t):
     """QSS generado desde los tokens: nada de hex sueltos abajo de esta función."""
     hover, pressed = _mix(t["accent"], "#000000", 0.12), _mix(t["accent"], "#000000", 0.22)
     return f"""
-QWidget {{color: {t['text']}; font-size: 10pt;
+QWidget {{color: {t['text']}; font-size: 10pt; font-family: "{FONT_FAMILY}";
          selection-background-color: {t['accent']}; selection-color: {t['on_accent']};}}
 /* Sin "background" acá: con una regla general QWidget{{background:...}}, cada QLabel/QWidget sin
    fondo propio pinta su color opaco dentro de su propio rectángulo, tapando el fondo del contenedor
@@ -217,18 +239,59 @@ QScrollBar::add-line, QScrollBar::sub-line {{height: 0; width: 0; border: none; 
 QFrame#card {{border: 1px solid {t['elevated']}; border-radius: 8px; background: {t['panel']};}}
 QFrame#card[accent="true"] {{background: {_rgba(t['accent'], 35)}; border-color: {t['accent']};}}
 QLabel#cardLbl {{color: {t['text2']}; font-size: 9pt;}}
-QLabel#cardVal {{font-size: 16pt;}}
-QFrame#card[accent="true"] QLabel#cardLbl, QFrame#card[accent="true"] QLabel#cardVal {{color: {t['accent']};}}
+QLabel#cardVal {{font-size: 17pt; font-weight: 600;}}
+QLabel#cardUnit {{color: {t['text2']}; font-size: 10.5pt; font-weight: 500;}}
+QFrame#card[accent="true"] QLabel#cardLbl, QFrame#card[accent="true"] QLabel#cardUnit {{color: {t['accent']};}}
+QFrame#card[accent="true"] QLabel#cardVal {{color: {t['text']};}}
+QProgressBar#kpiBar {{min-height: 4px; max-height: 4px; background: {_rgba(t['accent'], 45)}; border-radius: 2px;}}
+QProgressBar#kpiBar::chunk {{background: {t['accent']}; border-radius: 2px;}}
 QLabel#warn {{color: {t['warn']};}}
 QLabel#error {{color: {t['error']};}}
 QLabel#hint {{color: {t['text2']};}}
 QFrame#section {{margin: 3px 0;}}
 QWidget#appHeader {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
+QLabel#appTitle {{font-weight: 600; font-size: 11pt;}}
+QLabel#appLogo {{background: {t['accent']}; border-radius: 7px;}}
+QFrame#fileChip {{background: {t['elevated']}; border: 1px solid {_mix(t['elevated'], t['control'], 0.35)};
+                  border-radius: 8px;}}
+QLabel#chipName {{font-weight: 600;}}
+QFrame#headerSep {{background: {t['elevated']};}}
+QToolButton#iconBtn {{background: transparent; border: 1px solid {_mix(t['elevated'], t['control'], 0.35)};
+                      border-radius: 8px; padding: 6px;}}
+QToolButton#iconBtn:hover {{background: {_rgba(t['accent'], 30)}; border-color: {t['accent']};}}
+QToolButton#iconBtn::menu-indicator {{image: none; width: 0;}}
+QMenu {{background: {t['panel']}; border: 1px solid {_mix(t['elevated'], t['control'], 0.35)}; padding: 4px;}}
+QMenu::item {{padding: 6px 24px 6px 12px; border-radius: 4px;}}
+QMenu::item:selected {{background: {_rgba(t['accent'], 45)};}}
+QMenu::separator {{height: 1px; background: {t['elevated']}; margin: 4px 6px;}}
+QWidget#statusLine {{background: {t['panel']}; border-top: 1px solid {t['elevated']};}}
+QLabel#statusText {{color: {t['text2']}; font-size: 9pt;}}
+QWidget#emptyState {{background: {t['bg']};}}
+QFrame#emptyCard {{background: {t['panel']}; border: 2px dashed {_mix(t['elevated'], t['control'], 0.5)};
+                   border-radius: 14px;}}
+QLabel#emptyIcon {{background: {_rgba(t['accent'], 40)}; border-radius: 14px;}}
+QLabel#emptyTitle {{font-size: 15pt; font-weight: 600;}}
+QLabel#groupTitle {{color: {t['text2']}; font-size: 8.5pt; font-weight: 600;}}
+QPushButton#recentItem {{text-align: left; background: transparent; border: 1px solid {t['elevated']};
+                         border-radius: 9px; padding: 10px 12px; min-height: 40px;}}
+QPushButton#recentItem:hover {{background: {_rgba(t['accent'], 22)}; border-color: {t['accent']};}}
+QLabel#valueChip {{background: {t['elevated']}; border-radius: 6px; padding: 1px 8px; font-weight: 500;}}
+QLabel#valueChip:disabled {{color: {t['text2']};}}
+QFrame#infoBox {{background: {t['bg']}; border-radius: 8px;}}
+QFrame#switchRow {{background: {t['bg']}; border: 1px solid {t['elevated']}; border-radius: 8px;}}
+QFrame#rule {{background: {t['elevated']}; max-height: 1px; min-height: 1px;}}
+QCheckBox#switch {{spacing: 0;}}
+QCheckBox#switch::indicator {{width: 34px; height: 18px; border: none; background: transparent; border-radius: 9px;
+                             image: url({_switch_svg_path(False, t['control'], t['panel'])});}}
+QCheckBox#switch::indicator:checked {{image: url({_switch_svg_path(True, t['accent'], t['on_accent'])});}}
+QCheckBox#switch::indicator:disabled {{image: url({_switch_svg_path(False, t['elevated'], t['control'])});}}
 QWidget#panelFooter {{background: {t['panel']}; border-top: 1px solid {t['elevated']};}}
 QWidget#resultsBar {{background: {t['panel']}; border-bottom: 1px solid {t['elevated']};}}
 
-QWidget#sectionCard {{background: {t['panel']}; border: 1px solid {t['elevated']}; border-radius: 8px;
+QWidget#sectionCard {{background: {t['panel']}; border: 1px solid {t['elevated']}; border-radius: 10px;
                      margin-bottom: 8px;}}
+QWidget#sectionCard[open="true"] {{border-color: {_mix(t['accent'], t['panel'], 0.45)};}}
+QLabel#sectionSummary {{color: {t['text2']}; font-size: 9pt;}}
 QWidget#sectionHeader {{background: transparent; border: none; border-bottom: none; border-radius: 8px;}}
 QWidget#sectionHeader:hover {{background: {_rgba(t['accent'], 18)};}}
 QWidget#sectionHeader:focus {{border: 2px solid {t['accent']};}}
@@ -273,6 +336,7 @@ class MapPage(QWebEnginePage):
     pass_drawn = Signal(str)  # flecha A -> B de la dirección de la pasada
     cell_clicked = Signal(str)  # [lat, lon] de un click con la edición de celdas activa
     no_webgl = Signal()  # la página de MapLibre no tiene WebGL2: hay que cargar la de Leaflet
+    boxes_toggled = Signal(bool)  # casilla "Mostrar cajas del modelo" de la leyenda del mapa
 
     def javaScriptConsoleMessage(self, level, message, line, source):
         if message.startswith(DRAWN_PREFIX):
@@ -283,6 +347,8 @@ class MapPage(QWebEnginePage):
             self.cell_clicked.emit(message[len(CELL_PREFIX):])
         elif message == NO_WEBGL:
             self.no_webgl.emit()
+        elif message.startswith(BOXES_PREFIX):
+            self.boxes_toggled.emit(message[len(BOXES_PREFIX):] == "1")
 
 
 class NoWheelOnValues(QObject):
@@ -311,14 +377,15 @@ class NoWheelOnValues(QObject):
 class FloatSlider(QWidget):
     valueChanged = Signal(float)
 
-    def __init__(self, label, lo, hi, step, value, tip=""):
+    def __init__(self, label, lo, hi, step, value, tip="", unit=""):
         super().__init__()
-        self.lo, self.step = lo, step
+        self.lo, self.step, self.unit = lo, step, unit
         self.decimals = max(0, -math.floor(math.log10(step)))
         self.slider = QSlider(Qt.Horizontal)  # la rueda la bloquea NoWheelOnValues
         self.slider.setRange(0, round((hi - lo) / step))
         self.slider.setValue(round((min(max(value, lo), hi) - lo) / step))
         self.val = QLabel()
+        self.val.setObjectName("valueChip")
         title = QLabel(label)
         title.setWordWrap(True)
         head = QHBoxLayout()
@@ -336,31 +403,87 @@ class FloatSlider(QWidget):
         return round(self.lo + self.slider.value() * self.step, 6)
 
     def _changed(self, *_):
-        self.val.setText(f"{self.value():.{self.decimals}f}")
+        self.val.setText(f"{self.value():.{self.decimals}f}" + (f" {self.unit}" if self.unit else ""))
         self.valueChanged.emit(self.value())
 
 
 class Card(QFrame):
-    """Tarjeta de la barra de resultados (REDISENO_UI.md 3.6). accent=True: la de "A aplicar", con fondo
-    y texto en el color del tema en vez del borde izquierdo de 6 px de antes del rediseño."""
+    """Tarjeta de la barra de resultados. accent=True: la de "A aplicar", con fondo y texto en el color del tema y una
+    barra con la proporción (set_fraction). swatch: muestra del color de la capa en el mapa. El valor se separa en
+    número y unidad ("24.84 ha" -> "24.84" grande + "ha" chica), como en la maqueta de la etapa 3 (2026-11-29)."""
 
-    def __init__(self, label, tip="", accent=False):
+    def __init__(self, label, tip="", accent=False, swatch=None):
         super().__init__()
         self.setObjectName("card")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setProperty("accent", accent)
         self.setToolTip(tip)
-        lbl, self.val = QLabel(label), QLabel("—")
-        lbl.setObjectName("cardLbl")
+        self.lbl = QLabel(label)
+        self.lbl.setObjectName("cardLbl")
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        if swatch:
+            sw = QLabel()
+            sw.setFixedSize(8, 8)
+            sw.setStyleSheet(f"background: {swatch}; border-radius: 2px;")
+            head.addWidget(sw)
+        head.addWidget(self.lbl, 1)
+        self.val, self.unit = QLabel("—"), QLabel("")
         self.val.setObjectName("cardVal")
+        self.unit.setObjectName("cardUnit")
         self.val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        f = self.val.font()
+        f.setFeature(QFont.Tag("tnum"), 1)  # dígitos de ancho fijo: con Inter el punto decimal se ve bien (probado)
+        self.val.setFont(f)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        row.addWidget(self.val, 0, Qt.AlignBaseline)
+        row.addWidget(self.unit, 1, Qt.AlignBaseline)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 6)
-        lay.addWidget(lbl)
-        lay.addWidget(self.val)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(3)
+        lay.addLayout(head)
+        lay.addLayout(row)
+        self.bar = None
+        if accent:
+            self.bar = QProgressBar()
+            self.bar.setObjectName("kpiBar")
+            self.bar.setTextVisible(False)
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(0)
+            lay.addWidget(self.bar)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
     def set(self, value):
-        self.val.setText(str(value))
+        text = str(value)
+        num, _, unit = text.rpartition(" ")
+        if num and unit and not unit[0].isdigit():
+            self.val.setText(num)
+            self.unit.setText(unit)
+        else:
+            self.val.setText(text)
+            self.unit.setText("")
+        if self.bar is not None and text == "—":
+            self.bar.setValue(0)
+
+    def set_label(self, text):
+        self.lbl.setText(text)
+
+    def set_fraction(self, frac):
+        if self.bar is not None:
+            self.bar.setValue(round(max(0.0, min(1.0, frac)) * 1000))
+
+
+class _DoseTable:
+    """Las hectáreas de cada fila de dosis. Antes era una QTableWidget (los campos quedaban cortados dentro de las
+    celdas); el resto de la app sigue usando rx_table.item(fila, 2).setText(...)."""
+
+    def __init__(self, ha_labels):
+        self._ha = ha_labels
+
+    def item(self, row, col):
+        assert col == 2, "solo la columna de hectáreas"
+        return self._ha[row]
 
 
 def label(text, kind=None):
@@ -371,21 +494,40 @@ def label(text, kind=None):
     return w
 
 
-def section(title, color=None, header=None):
-    """Caja para agrupar ajustes relacionados, con una franja de color a la izquierda que relaciona el grupo con
-    lo que pinta en el mapa (rojo = detectado por el modelo, naranja = sin detección).
+def section(title, color=None, header=None, trailing=None):
+    """Grupo de ajustes relacionados: título en mayúsculas chicas con una muestra del color con que se pinta en el mapa
+    (rojo = detectado por el modelo, naranja = sin detección). Antes era una franja de color a la izquierda; la
+    maqueta de la etapa 3 (2026-11-29) la cambió por la muestra.
 
-    header, si se pasa, reemplaza el QLabel del título (por ejemplo un QCheckBox que además activa/desactiva el
-    grupo). Devuelve (frame, layout) para seguir agregando widgets."""
+    header reemplaza el título (compatibilidad); trailing va a la derecha del título (por ejemplo el interruptor que
+    activa el grupo). Devuelve (frame, layout) para seguir agregando widgets."""
     frame = QFrame()
     frame.setObjectName("section")
-    frame.setAttribute(Qt.WA_StyledBackground, True)  # si no, QFrame no pinta el borde del stylesheet
-    if color:
-        frame.setStyleSheet(f"QFrame#section {{border: none; border-left: 3px solid {color};}}")
     lay = QVBoxLayout(frame)
-    lay.setContentsMargins(8, 2, 0, 2)
-    lay.addWidget(header or label(f"<b>{title}</b>"))
+    lay.setContentsMargins(0, 4, 0, 2)
+    lay.setSpacing(10)
+    if header is not None and trailing is None:
+        lay.addWidget(header)
+        return frame, lay
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    if color:
+        sw = QLabel()
+        sw.setFixedSize(10, 10)
+        sw.setStyleSheet(f"background: {color}; border-radius: 3px;")
+        row.addWidget(sw)
+    row.addWidget(label(title.upper(), "groupTitle"), 1)
+    if trailing is not None:
+        row.addWidget(trailing)
+    lay.addLayout(row)
     return frame, lay
+
+
+def rule():
+    """Línea divisoria entre grupos de un mismo paso."""
+    line = QFrame()
+    line.setObjectName("rule")
+    return line
 
 
 class _ClickableWidget(QWidget):
@@ -429,7 +571,7 @@ class Section(QWidget):
         self.header = _ClickableWidget()
         self.header.setObjectName("sectionHeader")
         self.header.setCursor(Qt.PointingHandCursor)
-        self.header.setMinimumHeight(44)
+        self.header.setMinimumHeight(52)
         self.header.setAccessibleName(title)
         self.dot = QLabel()
         self.dot.setObjectName("sectionDot")
@@ -437,24 +579,31 @@ class Section(QWidget):
         self.dot.setAlignment(Qt.AlignCenter)
         title_lbl = QLabel(title)
         title_lbl.setStyleSheet("font-weight: 600;")
+        self.summary = QLabel("")
+        self.summary.setObjectName("sectionSummary")
+        self.summary.hide()
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        titles.setContentsMargins(0, 8, 0, 8)
+        titles.addWidget(title_lbl)
+        titles.addWidget(self.summary)
         self.badge = QLabel()
         self.badge.setObjectName("sectionBadge")
         self.chevron = label("▸", "hint")
         self.chevron.setFixedWidth(14)
 
         head_lay = QHBoxLayout(self.header)
-        head_lay.setContentsMargins(16, 0, 12, 0)
-        head_lay.setSpacing(10)
-        for w in (self.dot, title_lbl):
-            head_lay.addWidget(w)
-        head_lay.addStretch(1)
+        head_lay.setContentsMargins(14, 0, 12, 0)
+        head_lay.setSpacing(12)
+        head_lay.addWidget(self.dot)
+        head_lay.addLayout(titles, 1)
         head_lay.addWidget(self.badge)
         head_lay.addWidget(self.chevron)
 
         self.body = QWidget()
         self.body_layout = QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(16, 2, 16, 16)
-        self.body_layout.setSpacing(10)
+        self.body_layout.setContentsMargins(14, 2, 14, 16)
+        self.body_layout.setSpacing(12)
         self.body.setVisible(open)
 
         lay = QVBoxLayout(self)
@@ -467,6 +616,7 @@ class Section(QWidget):
         self.set_done(False)
         self.set_badge("")
         self._update_chevron()
+        self._polish_open()
 
     def addWidget(self, w):  # para migrar un QGroupBox: bl = box.body_layout y el resto no cambia
         self.body_layout.addWidget(w)
@@ -483,10 +633,21 @@ class Section(QWidget):
         self._open = open_
         self.body.setVisible(open_)
         self._update_chevron()
+        self._polish_open()
         self.toggled.emit(open_)
 
     def is_open(self):
         return self._open
+
+    def _polish_open(self):
+        self.setProperty("open", self._open)  # borde del color del tema en el paso abierto (QSS sectionCard[open])
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_summary(self, text):
+        """Línea de resumen debajo del título: qué se hizo en el paso o qué hay que hacer."""
+        self.summary.setText(text)
+        self.summary.setVisible(bool(text))
 
     def _update_chevron(self):
         self.chevron.setText("▾" if self._open else "▸")
@@ -696,7 +857,7 @@ class MainWindow(QMainWindow):
         # tabs.addTab(self._scroll(TrainingTab(self)), "Entrenamiento")
         # from maleza.revision_rapida import ReviewTab  # TEMPORAL: revision_rapida
         # tabs.addTab(self._scroll(ReviewTab(self)), "Revisión (temporal)")
-        tabs.setMinimumWidth(380)
+        tabs.setMinimumWidth(400)  # el contenido pide ~380 px; con la barra de scroll vertical, 400 entra sin cortes
         # Con una sola pestaña, la tira de QTabWidget no aporta nada (REDISENO_UI.md paso 2): se oculta.
         # Si Entrenamiento/Revisión vuelven, pasan a la barra superior (botones propios, no esta tira).
         tabs.tabBar().setVisible(False)
@@ -704,25 +865,53 @@ class MainWindow(QMainWindow):
         header = QWidget()
         header.setObjectName("appHeader")
         header.setAttribute(Qt.WA_StyledBackground, True)
-        header.setFixedHeight(44)
+        header.setFixedHeight(52)
         hl = QHBoxLayout(header)
-        hl.setContentsMargins(16, 0, 16, 0)
-        logo = QLabel()
-        logo.setPixmap(QIcon(str(LOGO_PATH)).pixmap(36, 36))
-        hl.addWidget(logo)
+        hl.setContentsMargins(16, 0, 12, 0)
+        hl.setSpacing(12)
+        self.logo_lbl = QLabel()
+        self.logo_lbl.setObjectName("appLogo")
+        self.logo_lbl.setFixedSize(28, 28)
+        self.logo_lbl.setAlignment(Qt.AlignCenter)
+        hl.addWidget(self.logo_lbl)
         title = QLabel("Detección de malezas")
-        title.setStyleSheet("font-weight: 700; font-size: 11pt;")
+        title.setObjectName("appTitle")
         hl.addWidget(title)
+        self.header_sep = QFrame()
+        self.header_sep.setObjectName("headerSep")
+        self.header_sep.setFixedSize(1, 24)
+        self.header_sep.hide()
+        hl.addWidget(self.header_sep)
+        self.file_chip = self._build_file_chip()
+        hl.addWidget(self.file_chip)
         hl.addStretch(1)
-        # Lugar para pestañas / selector de modelo (REDISENO_UI.md paso 2), vacío por ahora: están
-        # ocultos a pedido del usuario, sin relación con el rediseño.
-        hl.addWidget(label("Tema:", "hint"))
-        self.theme_combo = QComboBox()
+        hl.addWidget(self.open_btn)  # se crea en _build_detection_panel (lo habilitan/deshabilitan los procesos)
+        # Configuración: tema y "Empezar de cero" (antes, combo de tema en la barra y botón ancho en el pie)
+        self.settings_btn = QToolButton()
+        self.settings_btn.setObjectName("iconBtn")
+        self.settings_btn.setToolTip("Configuración")
+        self.settings_btn.setAccessibleName("Configuración")
+        self.settings_btn.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.settings_btn)
+        menu.setToolTipsVisible(True)
+        tema_menu = menu.addMenu("Tema")
+        self.theme_actions = QActionGroup(self)
+        self.theme_actions.setExclusive(True)
         for key, nombre in (("grafito", "Grafito"), ("gris", "Gris"), ("claro", "Claro")):
-            self.theme_combo.addItem(nombre, key)
-        self.theme_combo.setCurrentIndex(self.theme_combo.findData(self.theme_key))
-        self.theme_combo.currentIndexChanged.connect(lambda i: self._set_theme(self.theme_combo.itemData(i)))
-        hl.addWidget(self.theme_combo)
+            act = QAction(nombre, self, checkable=True)
+            act.setData(key)
+            act.setChecked(key == self.theme_key)
+            act.triggered.connect(lambda _=False, k=key: self._set_theme(k))
+            self.theme_actions.addAction(act)
+            tema_menu.addAction(act)
+        menu.addSeparator()
+        # a pedido del usuario (2026-11-18): empezar de cero con otro ortomosaico sin cerrar la app
+        reset_act = menu.addAction("Empezar de cero (otro ortomosaico)")
+        reset_act.setToolTip("Descarga el ortomosaico, el perímetro, la detección y la prescripción. "
+                             "Los ajustes y el modelo quedan como están. Los archivos en disco no se borran.")
+        reset_act.triggered.connect(self.reset_session)
+        self.settings_btn.setMenu(menu)
+        hl.addWidget(self.settings_btn)
 
         self.view = QWebEngineView()
         page = MapPage(self.view)
@@ -730,24 +919,32 @@ class MainWindow(QMainWindow):
         page.pass_drawn.connect(self.on_pass_drawn)
         page.cell_clicked.connect(self.on_cell_clicked)
         page.no_webgl.connect(self._map_without_webgl)
+        page.boxes_toggled.connect(self.c_boxes.setChecked)
         self.view.setPage(page)
+        # soltar un archivo sobre el mapa lo abriría como página: que lo reciba la ventana (dropEvent)
+        self.view.setAcceptDrops(False)
         # el mapa es un .html local; el satélite viene de internet
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self.view.loadFinished.connect(self._map_loaded)
         self._show_placeholder("Elegí un ortomosaico para ver el mapa.")
 
-        # La barra de resultados va arriba del mapa, hermana de self.view (REDISENO_UI.md 3.6: no
-        # superpuesta, para no depender de reposicionarla a mano sobre el QWebEngineView).
-        right_pane = QWidget()
-        right_lay = QVBoxLayout(right_pane)
+        # La barra de resultados va arriba del mapa, hermana de self.view (REDISENO_UI.md 3.6: no superpuesta). Sin
+        # orto, en lugar del mapa se ve la pantalla de inicio (abrir, arrastrar, recientes): right_stack.
+        map_pane = QWidget()
+        right_lay = QVBoxLayout(map_pane)
         right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(0)
         right_lay.addWidget(self.results_bar)
         right_lay.addWidget(self.view, 1)
+        right_lay.addWidget(self.status_line)
+        self.empty_state = self._build_empty_state()
+        self.right_stack = QStackedWidget()
+        self.right_stack.addWidget(self.empty_state)
+        self.right_stack.addWidget(map_pane)
 
         split = QSplitter()
         split.addWidget(tabs)
-        split.addWidget(right_pane)
+        split.addWidget(self.right_stack)
         split.setStretchFactor(1, 1)
         split.setSizes([420, 1080])
 
@@ -758,8 +955,10 @@ class MainWindow(QMainWindow):
         central_lay.addWidget(header)
         central_lay.addWidget(split, 1)
         self.setCentralWidget(central)
+        self.setAcceptDrops(True)  # soltar un .tif en la ventana lo abre
 
         self._load_lists()
+        self._apply_icons()
 
     # ---------- armado de la UI ----------
 
@@ -767,8 +966,9 @@ class MainWindow(QMainWindow):
         """HTML del mapa mientras no hay nada que mostrar (sin orto, reproyectando, preparando la vista).
         Con los colores del tema: antes era gris sobre blanco, no se notaba al cambiar de tema."""
         t = self.theme
-        return (f"<body style='font-family:sans-serif;color:{t['text2']};background:{t['bg']};padding:2em'>"
-               f"{text}</body>")
+        return (f"<body style='margin:0;height:100vh;display:flex;align-items:center;justify-content:center;"
+                f"font:14px {FONT_FAMILY},\"Segoe UI\",sans-serif;color:{t['text2']};background:{t['bg']}'>"
+                f"{text}</body>")
 
     def _show_placeholder(self, text):
         """Reemplaza el mapa por un aviso. El mapa se vuelve a cargar entero cuando haya algo que mostrar."""
@@ -785,6 +985,9 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         app.setPalette(build_palette(self.theme))
         app.setStyleSheet(build_qss(self.theme))
+        for act in self.theme_actions.actions():
+            act.setChecked(act.data() == key)
+        self._apply_icons()
         if self._map_state is None and not self.ortho_combo.currentData():  # muestra el aviso: refrescarlo
             self._show_placeholder("Elegí un ortomosaico para ver el mapa.")
         self._save_tema(key)
@@ -802,11 +1005,184 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
+    def _build_file_chip(self):
+        """Orto abierto en la barra superior: nombre y resolución · tamaño · CRS (antes, una fila en el paso 1)."""
+        chip = QFrame()
+        chip.setObjectName("fileChip")
+        chip.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QHBoxLayout(chip)
+        lay.setContentsMargins(10, 5, 12, 5)
+        lay.setSpacing(8)
+        self.chip_icon = QLabel()
+        self.chip_icon.setFixedSize(15, 15)
+        self.chip_name = QLabel()
+        self.chip_name.setObjectName("chipName")
+        self.chip_meta = QLabel()
+        self.chip_meta.setObjectName("hint")
+        for w in (self.chip_icon, self.chip_name, self.chip_meta):
+            lay.addWidget(w)
+        chip.hide()
+        return chip
+
+    def _build_empty_state(self):
+        """Pantalla de inicio en lugar del mapa vacío (etapa 3): abrir, arrastrar a la ventana y recientes."""
+        w = QWidget()
+        w.setObjectName("emptyState")
+        w.setAttribute(Qt.WA_StyledBackground, True)
+        col = QWidget()
+        col.setFixedWidth(520)
+        cl = QVBoxLayout(col)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(22)
+        card = QFrame()
+        card.setObjectName("emptyCard")
+        card.setAttribute(Qt.WA_StyledBackground, True)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(32, 34, 32, 30)
+        v.setSpacing(12)
+        self.empty_icon = QLabel()
+        self.empty_icon.setObjectName("emptyIcon")
+        self.empty_icon.setFixedSize(56, 56)
+        self.empty_icon.setAlignment(Qt.AlignCenter)
+        title = QLabel("Abrí un ortomosaico para empezar")
+        title.setObjectName("emptyTitle")
+        train_res = self.cfg["predict"].get("train_resolution_m")
+        text = label("GeoTIFF RGB o multiespectral, en cualquier sistema de coordenadas."
+                     + (f" El modelo está entrenado con {train_res * 100:.0f} cm/px." if train_res else ""), "hint")
+        text.setFixedWidth(400)  # con ancho libre, un QLabel con salto de línea centrado se achica y corta el texto
+        self.empty_open_btn = QPushButton("Abrir ortomosaico…")
+        self.empty_open_btn.setObjectName("primary")
+        self.empty_open_btn.setMinimumHeight(40)
+        self.empty_open_btn.clicked.connect(self.open_ortho)
+        drop = QLabel("o arrastralo a esta ventana")
+        drop.setObjectName("hint")
+        for lbl_w in (title, text, drop):
+            lbl_w.setAlignment(Qt.AlignCenter)
+        for wd in (self.empty_icon, title, text, self.empty_open_btn, drop):
+            v.addWidget(wd, 0, Qt.AlignHCenter)
+        cl.addWidget(card)
+        self.recent_box = QWidget()
+        rl = QVBoxLayout(self.recent_box)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(6)
+        rl.addWidget(label("RECIENTES", "groupTitle"))
+        self.recent_list = QVBoxLayout()
+        self.recent_list.setSpacing(6)
+        rl.addLayout(self.recent_list)
+        cl.addWidget(self.recent_box)
+        outer = QVBoxLayout(w)
+        outer.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(col)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(2)
+        self._refresh_recent()
+        return w
+
+    def _recent(self):
+        try:
+            items = json.loads(QSettings().value("recientes", "[]"))
+            return [r for r in items if isinstance(r, dict) and r.get("path")]
+        except (TypeError, ValueError):
+            return []
+
+    def _add_recent(self, path, meta):
+        import datetime
+        items = [r for r in self._recent() if os.path.normcase(r["path"]) != os.path.normcase(path)]
+        items.insert(0, {"path": path, "meta": meta, "fecha": datetime.date.today().isoformat()})
+        QSettings().setValue("recientes", json.dumps(items[:RECENT_MAX]))
+        self._refresh_recent()
+
+    def _refresh_recent(self):
+        """Botones de la lista de recientes (solo los archivos que siguen existiendo)."""
+        import datetime
+        while self.recent_list.count():
+            item = self.recent_list.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        today = datetime.date.today()
+        meses = "ene feb mar abr may jun jul ago sep oct nov dic".split()
+        shown = 0
+        for r in self._recent():
+            if not os.path.exists(r["path"]):
+                continue
+            try:
+                d = datetime.date.fromisoformat(r.get("fecha", ""))
+                when = "Hoy" if d == today else f"{d.day} {meses[d.month - 1]}"
+            except ValueError:
+                when = ""
+            btn = QPushButton()
+            btn.setObjectName("recentItem")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(r["path"])
+            btn.setAccessibleName(f"Abrir {os.path.basename(r['path'])}")
+            bl = QHBoxLayout(btn)
+            bl.setContentsMargins(12, 6, 12, 6)
+            texts = QVBoxLayout()
+            texts.setSpacing(2)
+            name = QLabel(os.path.basename(r["path"]))
+            name.setStyleSheet("font-weight: 500;")
+            meta = label(r.get("meta", ""), "hint")
+            texts.addWidget(name)
+            texts.addWidget(meta)
+            bl.addLayout(texts, 1)
+            bl.addWidget(label(when, "hint"))
+            for lbl_w in (name, meta):
+                lbl_w.setAttribute(Qt.WA_TransparentForMouseEvents)
+            btn.setMinimumHeight(62)
+            btn.clicked.connect(lambda _=False, pth=r["path"]: self.open_ortho_path(pth))
+            self.recent_list.addWidget(btn)
+            shown += 1
+        self.recent_box.setVisible(shown > 0)
+
+    def _switch_row(self, title, sub, switch):
+        """Fila con título, una ayuda corta y el interruptor a la derecha (grilla, agrandar manchones)."""
+        row = QFrame()
+        row.setObjectName("switchRow")
+        row.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(10)
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        texts.addWidget(QLabel(title))
+        texts.addWidget(label(sub, "hint"))
+        lay.addLayout(texts, 1)
+        lay.addWidget(switch)
+        return row
+
+    def _apply_icons(self):
+        """Íconos con los colores del tema actual (se repinta al cambiar de tema)."""
+        t = self.theme
+        self.logo_lbl.setPixmap(iconos.pixmap("logo", t["on_accent"], 16, stroke=2.2))
+        self.empty_icon.setPixmap(iconos.pixmap("layers", t["accent"], 28, stroke=1.8))
+        self.chip_icon.setPixmap(iconos.pixmap("layers", t["text2"], 15))
+        self.monitor_info_icon.setPixmap(iconos.pixmap("info", t["text2"], 15))
+        self.settings_btn.setIcon(iconos.icon("settings", t["text2"], 16))
+        for btn, name in ((self.open_btn, "folder"), (self.draw_btn, "polygon"), (self.perim_btn, "upload"),
+                          (self.heading_btn, "arrow"), (self.rx_export_btn, "download"), (self.edit_btn, "edit")):
+            btn.setIcon(iconos.icon(name, t["text"], 16, disabled=t["text2"]))
+        for btn, name in ((self.empty_open_btn, "folder"), (self.detect_btn, "scan")):
+            btn.setIcon(iconos.icon(name, t["on_accent"], 16, disabled=t["text2"]))
+
+    def dragEnterEvent(self, event):
+        if any(u.toLocalFile().lower().endswith((".tif", ".tiff")) for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.toLocalFile().lower().endswith((".tif", ".tiff"))]
+        if paths:
+            event.acceptProposedAction()
+            self.open_ortho_path(paths[0])
+
     @staticmethod
     def _scroll(widget):
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # el panel se acomoda al ancho, solo scroll vertical
         area.setWidget(widget)
         return area
 
@@ -818,19 +1194,16 @@ class MainWindow(QMainWindow):
         footer.setObjectName("panelFooter")
         footer.setAttribute(Qt.WA_StyledBackground, True)
         outer = QVBoxLayout(footer)
-        outer.setContentsMargins(16, 10, 16, 10)
+        outer.setContentsMargins(16, 12, 16, 12)
         outer.setSpacing(8)
         fl = QHBoxLayout()
         fl.setSpacing(12)
-        fl.addWidget(self.apply_warn, 1)
+        fl.addWidget(self.apply_warn)
+        fl.addStretch(1)
+        self.apply_btn.setMinimumWidth(150)
+        self.apply_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         fl.addWidget(self.apply_btn)
         outer.addLayout(fl)
-        # a pedido del usuario (2026-11-18): empezar de cero con otro ortomosaico sin cerrar la app
-        reset_btn = QPushButton("Empezar de cero (otro ortomosaico)")
-        reset_btn.setToolTip("Descarga el ortomosaico, el perímetro, la detección y la prescripción. "
-                             "Los ajustes y el modelo quedan como están. Los archivos en disco no se borran.")
-        reset_btn.clicked.connect(self.reset_session)
-        outer.addWidget(reset_btn)
         return footer
 
     def reset_session(self):
@@ -887,6 +1260,8 @@ class MainWindow(QMainWindow):
         self._update_edit_label()
         self._update_heading_label()
         self.status.setText("")
+        self.file_chip.hide()
+        self.header_sep.hide()
         self._set_result_enabled(False)
         self.area_section.set_open(True)
         for s in (self.detect_section, self.settings_box, self.rx_box):
@@ -895,31 +1270,40 @@ class MainWindow(QMainWindow):
         self.on_selection_changed()
 
     def _build_results_bar(self):
-        """Barra de resultados (REDISENO_UI.md 3.6): hermana de self.view en el panel derecho, no
-        superpuesta al mapa. Reemplaza al QGroupBox "5. Resultado" de antes del rediseño; mismos
-        self.cards/self.status/self.c_boxes y misma API (Card.set, etc.), solo cambia dónde viven."""
+        """Barra de resultados (REDISENO_UI.md 3.6): hermana de self.view, no superpuesta al mapa. Cuatro tarjetas del
+        mismo ancho (etapa 3, 2026-11-29). La leyenda y "Cajas del modelo" pasaron a la leyenda del mapa (mapa.js);
+        self.status, a la línea de estado debajo del mapa (self.status_line)."""
         bar = QWidget()
         bar.setObjectName("resultsBar")
         bar.setAttribute(Qt.WA_StyledBackground, True)
-        outer = QVBoxLayout(bar)
-        outer.setContentsMargins(16, 10, 16, 10)
-        outer.setSpacing(6)
-
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        self.cards = {"total": Card("Lote"), "weed": Card("Con malezas"),
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 12, 16, 12)
+        row.setSpacing(12)
+        self.cards = {"total": Card("Superficie del lote"), "weed": Card("Con malezas", swatch=LAYER_COLORS["modelo"]),
                       "clean": Card("Sin malezas"), "pct": Card("A aplicar", accent=True)}
         for c in self.cards.values():
-            row.addWidget(c)
-        row.addStretch(1)
-        row.addWidget(label("Rojo: detectado por el modelo · Naranja: verde sin detección", "hint"))
+            row.addWidget(c, 1)
+
+        self.status_line = QWidget()
+        self.status_line.setObjectName("statusLine")
+        self.status_line.setAttribute(Qt.WA_StyledBackground, True)
+        self.status_line.setFixedHeight(30)
+        sl = QHBoxLayout(self.status_line)
+        sl.setContentsMargins(16, 0, 16, 0)
+        sl.setSpacing(16)
+        self.status = QLabel("")
+        self.status.setObjectName("statusText")
+        self.status_origin = QLabel("")
+        self.status_origin.setObjectName("statusText")
+        # la casilla vive en la leyenda del mapa (mapa.js, PageMap.boxes_toggled); esta se ve solo con el mapa de
+        # respaldo (Leaflet), que no tiene esa leyenda
         self.c_boxes = QCheckBox("Cajas del modelo")
         self.c_boxes.toggled.connect(lambda *_: self.render_map())
-        row.addWidget(self.c_boxes)
-        outer.addLayout(row)
-
-        self.status = label("", "hint")
-        outer.addWidget(self.status)
+        self.c_boxes.hide()
+        sl.addWidget(self.status)
+        sl.addStretch(1)
+        sl.addWidget(self.c_boxes)
+        sl.addWidget(self.status_origin)
         return bar
 
     def _build_detection_panel(self):
@@ -942,15 +1326,12 @@ class MainWindow(QMainWindow):
 
         self.area_section = box = Section(1, "Área de trabajo", open=True)
         bl = box.body_layout
-        row = QHBoxLayout()
-        self.ortho_combo = QComboBox()
-        self.ortho_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.ortho_combo.setPlaceholderText("Abrí un ortomosaico…")
-        self.open_btn = QPushButton("Abrir…")
+        # El orto abierto se ve en la barra superior (file_chip) y se abre desde ahí o desde la pantalla de inicio
+        # (etapa 3). ortho_combo sigue siendo la fuente de verdad del orto elegido, pero no se muestra.
+        self.ortho_combo = QComboBox(panel)
+        self.ortho_combo.hide()
+        self.open_btn = QPushButton("Abrir ortomosaico")
         self.open_btn.setToolTip("Elegir un GeoTIFF de cualquier carpeta (no se copia)")
-        row.addWidget(self.ortho_combo, 1)
-        row.addWidget(self.open_btn)
-        bl.addLayout(row)
         # Una sola línea (REDISENO_UI.md 3.1): los valores ya incluyen su unidad/etiqueta
         # ("14151 x 9494 px", "5.0 cm/px"...), así que no hace falta repetir "Tamaño:", "Resolución:".
         # Oculta hasta que hay un orto listo (show_ortho): vacía era una fila de "— · — · — · —" (pedido 2026-11-17).
@@ -965,12 +1346,11 @@ class MainWindow(QMainWindow):
                 self.info_form.addWidget(label("·", "hint"))
             self.info_form.addWidget(w)
         self.info_form.addStretch(1)
-        self.info_row.hide()
-        bl.addWidget(self.info_row)
+        self.info_row.hide()  # ya no se muestra: los datos del orto van en la barra superior (file_chip)
         self.ortho_msg = label("", "warn")
         self.ortho_msg.hide()
         bl.addWidget(self.ortho_msg)
-        bl.addWidget(label("<b>Perímetro o recorte manual</b>"))
+        bl.addWidget(label("PERÍMETRO O RECORTE (OPCIONAL)", "groupTitle"))
         self.draw_btn = QPushButton("Dibujar recorte en el mapa")
         self.draw_btn.setToolTip("Marcá el borde con clicks y cerrá en el primer punto. También podés elegir el rectángulo "
                                  "en la barra del mapa. Un dibujo nuevo reemplaza al perímetro cargado.")
@@ -1035,36 +1415,41 @@ class MainWindow(QMainWindow):
         self.adv_note.hide()
         bl.addWidget(self.adv_note)
 
-        self.s_area = FloatSlider("Área mínima de mancha (m²)", 0.02, 1.0, 0.02, pc.get("green_min_area_m2", 0.1),
-                                  "Piso general: manchas más chicas se ignoran, tengan o no detección.")
+        self.s_area = FloatSlider("Área mínima de mancha", 0.02, 1.0, 0.02, pc.get("green_min_area_m2", 0.1),
+                                  "Piso general: manchas más chicas se ignoran, tengan o no detección.", unit="m²")
         bl.addWidget(self.s_area)
 
-        self.s_conf = FloatSlider("Confianza mínima del modelo", 0.05, 0.95, 0.05, self.cfg["predict"]["conf"],
+        self.s_conf = FloatSlider("Confianza mínima", 0.05, 0.95, 0.05, self.cfg["predict"]["conf"],
                                   "Filtra las detecciones en vivo sin volver a detectar.")
-        self.s_peak = FloatSlider("Verde mínimo (pico 2G−R−B)", 0, 100, 1, pc.get("green_min_peak", 25),
-                                  "Descarta manchas tocadas por el modelo cuyo píxel más verde no llega a este valor. "
-                                  "Puede ser bajo: el modelo ya confirma que hay una planta.")
+        self.s_peak = FloatSlider("Intensidad de verde mínima", 0, 100, 1, pc.get("green_min_peak", 25),
+                                  "Verde del píxel más verde de la mancha (pico de 2G−R−B, escala 0–255). Descarta "
+                                  "manchas tocadas por el modelo que no llegan a este valor. Puede ser bajo: el modelo "
+                                  "ya confirma que hay una planta.")
         self.c_keep = QCheckBox("Conservar detecciones sin verde")
         self.c_keep.setToolTip("Detecciones sin ninguna mancha verde válida. En barbecho suelen ser falsos "
                                "positivos; activado, se poligonizan con GrabCut.")
-        self.model_sec, slay = section("Marcadas por el modelo (rojo en el mapa)", "#ff2d2d")
+        self.model_sec, slay = section("Detectadas por el modelo", LAYER_COLORS["modelo"])
         for w in (self.s_conf, self.s_peak, self.c_keep):
             slay.addWidget(w)
         bl.addWidget(self.model_sec)
+        self.orphan_rule = rule()
+        bl.addWidget(self.orphan_rule)
 
-        self.c_orphans = QCheckBox("Sin detección (naranja en el mapa)")
+        self.c_orphans = QCheckBox()  # interruptor a la derecha del título del grupo
+        self.c_orphans.setObjectName("switch")
+        self.c_orphans.setAccessibleName("Incluir verde sin detección")
         self.c_orphans.setChecked(True)
-        self.c_orphans.setStyleSheet("font-weight: bold;")
         self.c_orphans.setToolTip("Manchas que el modelo no marcó: salen en naranja con origen 'exg' y confianza 0. "
                                   "Incluye cualquier verde (también bordes del lote). Desmarcado, no se agregan y "
                                   "los dos ajustes de abajo no hacen nada.")
-        self.s_orphan_area = FloatSlider("Área mínima (m²)", 0.05, 5.0, 0.05, pc["green_orphan_min_m2"],
-                                         "Más bajo = suma plantas chicas sueltas (y más ruido).")
-        self.s_orphan_peak = FloatSlider("Verde mínimo (pico 2G−R−B)", 0, 100, 1,
+        self.s_orphan_area = FloatSlider("Área mínima", 0.05, 5.0, 0.05, pc["green_orphan_min_m2"],
+                                         "Más bajo = suma plantas chicas sueltas (y más ruido).", unit="m²")
+        self.s_orphan_peak = FloatSlider("Intensidad de verde mínima", 0, 100, 1,
                                          pc.get("green_orphan_min_peak", 40),
-                                         "Sin el modelo que las confirme, las manchas de verde tenue suelen ser rastrojo. "
-                                         "Más alto = menos manchas naranjas falsas (y se pierden plantas pálidas).")
-        self.orphan_sec, slay = section("", "#ff8c00", header=self.c_orphans)
+                                         "Pico de 2G−R−B (escala 0–255). Sin el modelo que las confirme, las manchas de "
+                                         "verde tenue suelen ser rastrojo. Más alto = menos manchas naranjas falsas (y se "
+                                         "pierden plantas pálidas).")
+        self.orphan_sec, slay = section("Verde sin detección", LAYER_COLORS["exg"], trailing=self.c_orphans)
         for w in (self.s_orphan_area, self.s_orphan_peak):
             slay.addWidget(w)
         bl.addWidget(self.orphan_sec)
@@ -1079,7 +1464,7 @@ class MainWindow(QMainWindow):
                                        mc.get("ndvi_min_peak", 0.30),
                                        "Descarta manchas cuyo píxel más verde no llega a este valor. Subirlo saca "
                                        "manchas tenues, pero también pierde plantas chicas.")
-        self.ndvi_sec, slay = section("Vegetación por NDVI (rojo en el mapa)", "#ff2d2d")
+        self.ndvi_sec, slay = section("Vegetación por NDVI", LAYER_COLORS["modelo"])
         for w in (self.s_ndvi, self.s_ndvi_peak):
             slay.addWidget(w)
         bl.addWidget(self.ndvi_sec)
@@ -1087,10 +1472,10 @@ class MainWindow(QMainWindow):
 
         self.s_exg = FloatSlider("Umbral de verde (ExG)", 0.0, 0.2, 0.01, pc["exg_threshold"],
                                  "Más bajo = toma verdes más pálidos (y más rastrojo). Más alto = solo verde intenso.")
-        self.s_border = FloatSlider("Excluir franja del borde del ortomosaico (m)", 0.0, 20.0, 0.5,
+        self.s_border = FloatSlider("Excluir franja del borde del orto", 0.0, 20.0, 0.5,
                                     pc.get("border_exclude_m", 0.0),
                                     "Recorta los polígonos a esta distancia del borde del orto: alambrado, banquina y "
-                                    "cultivo vecino son verde real pero no maleza del lote. 0 = sin recorte.")
+                                    "cultivo vecino son verde real pero no maleza del lote. 0 = sin recorte.", unit="m")
         self._adv_defaults = {self.s_exg: pc["exg_threshold"], self.s_border: pc.get("border_exclude_m", 0.0)}
         self.adv_block = QWidget()
         adv_lay = QVBoxLayout(self.adv_block)
@@ -1116,65 +1501,83 @@ class MainWindow(QMainWindow):
         self.apply_btn.setObjectName("primary")
         self.apply_btn.setMinimumHeight(34)
         self.apply_btn.setEnabled(False)
-        self.apply_warn = label("Hay cambios sin aplicar", "warn")
+        self.apply_warn = label("● Cambios sin aplicar", "warn")
         self.apply_warn.hide()
         lay.addWidget(box)
 
         rc = self.cfg.get("prescripcion", {})
         self.rx_box = box = Section(4, "Prescripción")
         bl = box.body_layout
-        self.s_buffer = FloatSlider("Buffer (m)", 0.0, 20.0, 0.5, rc.get("buffer_m", 1.0),
-                                    "Agranda cada polígono el doble de este valor, une los que se tocan y reduce este "
-                                    "valor. Queda un margen de esta medida alrededor de la maleza.")
+        bl.addWidget(label("ZONAS DE APLICACIÓN", "groupTitle"))
+        self.s_buffer = FloatSlider("Margen alrededor de la maleza", 0.0, 20.0, 0.5, rc.get("buffer_m", 1.0),
+                                    "Buffer: agranda cada polígono el doble de este valor, une los que se tocan y reduce "
+                                    "este valor. Queda un margen de esta medida alrededor de la maleza.", unit="m")
         bl.addWidget(self.s_buffer)
-        self.c_grid = QCheckBox("Usar grilla cuadrada")
-        self.c_grid.setToolTip("La maleza se pasa a bloques cuadrados alineados al norte: toda celda que toca maleza "
-                               "se aplica entera, así que aumenta la superficie aplicada.")
-        bl.addWidget(self.c_grid)
-        self.s_grid = FloatSlider("Tamaño de celda (m)", 1.0, 20.0, 1.0, rc.get("grilla_m", 5.0),
-                                  "Lado de cada bloque de la grilla. Se aplica después del buffer.")
+        self.c_grid = QCheckBox()
+        self.c_grid.setObjectName("switch")
+        self.c_grid.setAccessibleName("Usar grilla cuadrada")
+        self.c_grid.setToolTip("La maleza se pasa a bloques cuadrados alineados al norte (o a la pasada): toda celda que "
+                               "toca maleza se aplica entera, así que aumenta la superficie aplicada.")
+        bl.addWidget(self._switch_row("Grilla de celdas", "Toda celda que toca maleza se aplica entera", self.c_grid))
+        self.s_grid = FloatSlider("Tamaño de celda", 1.0, 20.0, 1.0, rc.get("grilla_m", 5.0),
+                                  "Lado de cada bloque de la grilla. Se aplica después del buffer.", unit="m")
         bl.addWidget(self.s_grid)
-        self.heading_btn = QPushButton("Marcar dirección de la pasada en el mapa (A → B)")
+        self.heading_btn = QPushButton("Marcar dirección de la pasada (A → B)")
         self.heading_btn.setToolTip("Click en el punto A y después en el B, hacia donde avanza la máquina. Las columnas de "
                                     "la grilla quedan paralelas a la flecha. Esc cancela.")
         bl.addWidget(self.heading_btn)
         self.heading_lbl = label("", "hint")
         bl.addWidget(self.heading_lbl)
-        self.c_bg = QCheckBox("Agregar fondo al resto del lote")
+        bl.addWidget(rule())
+
+        dose_head = QHBoxLayout()
+        dose_head.addWidget(label("DOSIS", "groupTitle"), 1)
+        self.rx_unit = QComboBox()
+        self.rx_unit.addItems(list(UNITS))
+        self.rx_unit.setCurrentText(rc.get("unidad", "L/ha"))
+        self.rx_unit.setToolTip("Unidad de la dosis")
+        dose_head.addWidget(self.rx_unit)
+        bl.addLayout(dose_head)
+        doses = QGridLayout()
+        doses.setHorizontalSpacing(10)
+        doses.setVerticalSpacing(8)
+        doses.setColumnStretch(0, 1)
+        self.c_bg = QCheckBox("Fondo (resto del lote)")
         self.c_bg.setToolTip("Marcado: el resto del lote (perímetro cargado o, si no hay, el área del orto) lleva su "
                              "propia dosis. Sin marcar: el archivo lleva solo la zona de maleza. Los perfiles que se "
                              "cargan como límite nunca llevan fondo.")
-        bl.addWidget(self.c_bg)
-        self.rx_table = QTableWidget(2, 3)
-        self.rx_table.setHorizontalHeaderLabels(["Zona", "rx", "ha"])
-        self.rx_table.verticalHeader().hide()
-        self.rx_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.rx_spins = {}
-        for i, (zona, texto, val) in enumerate([("maleza", "Con maleza", rc.get("rx_maleza", 100.0)),
-                                                 ("fondo", "Fondo", rc.get("rx_fondo", 0.0))]):
-            item = QTableWidgetItem(texto)
-            item.setFlags(Qt.ItemIsEnabled)
-            self.rx_table.setItem(i, 0, item)
+        weed_name = QWidget()
+        wl = QHBoxLayout(weed_name)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.setSpacing(8)
+        sw = QLabel()
+        sw.setFixedSize(10, 10)
+        sw.setStyleSheet(f"background: {LAYER_COLORS['rx']}; border-radius: 3px;")
+        wl.addWidget(sw)
+        wl.addWidget(QLabel("Con maleza"), 1)
+        self.rx_spins, ha_lbls = {}, []
+        for i, (zona, name_w, val) in enumerate([("maleza", weed_name, rc.get("rx_maleza", 100.0)),
+                                                  ("fondo", self.c_bg, rc.get("rx_fondo", 0.0))]):
             spin = QDoubleSpinBox()
             spin.setRange(0, 100000)
             spin.setDecimals(2)
             spin.setValue(val)
-            spin.setFrame(False)
-            self.rx_table.setCellWidget(i, 1, spin)
-            ha = QTableWidgetItem("—")
-            ha.setFlags(Qt.ItemIsEnabled)
-            self.rx_table.setItem(i, 2, ha)
+            spin.setFixedWidth(104)
+            spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            spin.setAccessibleName(f"Dosis {'con maleza' if zona == 'maleza' else 'de fondo'}")
+            ha = label("—", "hint")
+            ha.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            ha.setMinimumWidth(64)
+            doses.addWidget(name_w, i, 0)
+            doses.addWidget(spin, i, 1)
+            doses.addWidget(ha, i, 2)
             self.rx_spins[zona] = spin
-        self.rx_table.setFixedHeight(self.rx_table.horizontalHeader().height() + 2 * self.rx_table.rowHeight(0) + 4)
-        bl.addWidget(self.rx_table)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Unidad:"))
-        self.rx_unit = QComboBox()
-        self.rx_unit.addItems(list(UNITS))
-        self.rx_unit.setCurrentText(rc.get("unidad", "L/ha"))
-        row.addWidget(self.rx_unit, 1)
-        bl.addLayout(row)
-        bl.addWidget(QLabel("Monitor:"))
+            ha_lbls.append(ha)
+        self.rx_table = _DoseTable(ha_lbls)
+        bl.addLayout(doses)
+        bl.addWidget(rule())
+
+        bl.addWidget(label("MONITOR DE LA PULVERIZADORA", "groupTitle"))
         self.rx_monitor = QComboBox()
         self.rx_monitor.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for key, monitor in PROFILES.items():
@@ -1185,25 +1588,57 @@ class MainWindow(QMainWindow):
                 item.setToolTip(monitor.note)
         self.rx_monitor.setCurrentIndex(self.rx_monitor.findData(rc.get("monitor", DEFAULT_MONITOR)))
         bl.addWidget(self.rx_monitor)
+        info_box = QFrame()
+        info_box.setObjectName("infoBox")
+        info_box.setAttribute(Qt.WA_StyledBackground, True)
+        il = QHBoxLayout(info_box)
+        il.setContentsMargins(10, 8, 10, 8)
+        il.setSpacing(8)
+        self.monitor_info_icon = QLabel()
+        self.monitor_info_icon.setFixedSize(16, 16)
+        il.addWidget(self.monitor_info_icon, 0, Qt.AlignTop)
         self.rx_monitor_note = label("", "hint")
-        bl.addWidget(self.rx_monitor_note)
-        self.c_machine = QCheckBox("Agrandar manchones chicos según la máquina")
+        il.addWidget(self.rx_monitor_note, 1)
+        bl.addWidget(info_box)
+        self.c_machine = QCheckBox()
+        self.c_machine.setObjectName("switch")
+        self.c_machine.setAccessibleName("Agrandar manchones chicos según la máquina")
         self.c_machine.setToolTip("Sin marcar, los manchones quedan como están.")
-        bl.addWidget(self.c_machine)
-        self.s_section = FloatSlider("Ancho de sección (m)", 0.0, 40.0, 0.5, rc.get("ancho_seccion_m", 0.0),
+        bl.addWidget(self._switch_row("Agrandar manchones chicos", "Según el ancho de sección, la velocidad y el retardo",
+                                      self.c_machine))
+        self.s_section = FloatSlider("Ancho de sección", 0.0, 40.0, 0.5, rc.get("ancho_seccion_m", 0.0),
                                      "Junto con la velocidad y el retardo define el manchón mínimo que la máquina "
-                                     "alcanza a cortar. En 0 no se agranda nada.")
-        self.s_speed = FloatSlider("Velocidad de trabajo (km/h)", 5.0, 40.0, 1.0, rc.get("velocidad_kmh", 20.0))
-        self.s_delay = FloatSlider("Retardo de válvulas (s)", 0.0, 5.0, 0.1, rc.get("retardo_s", 2.0),
-                                   "Tiempo entre la orden de la sección y el cambio real de la aplicación.")
+                                     "alcanza a cortar. En 0 no se agranda nada.", unit="m")
+        self.s_speed = FloatSlider("Velocidad de trabajo", 5.0, 40.0, 1.0, rc.get("velocidad_kmh", 20.0), unit="km/h")
+        self.s_delay = FloatSlider("Retardo de válvulas", 0.0, 5.0, 0.1, rc.get("retardo_s", 2.0),
+                                   "Tiempo entre la orden de la sección y el cambio real de la aplicación.", unit="s")
+        # se ven solo con el interruptor prendido (antes se veían siempre, deshabilitados); ocultos conservan el valor
+        self.machine_box = QWidget()
+        ml = QVBoxLayout(self.machine_box)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(10)
         for w in (self.s_section, self.s_speed, self.s_delay):
-            bl.addWidget(w)
+            ml.addWidget(w)
         self.rx_patch_note = label("", "hint")
-        bl.addWidget(self.rx_patch_note)
+        ml.addWidget(self.rx_patch_note)
+        self.machine_box.setVisible(False)
+        self.c_machine.toggled.connect(self.machine_box.setVisible)
+        bl.addWidget(self.machine_box)
+        bl.addWidget(rule())
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
         self.rx_btn = QPushButton("Generar prescripción")
         self.rx_btn.setObjectName("primary")
-        self.rx_btn.setMinimumHeight(34)
-        bl.addWidget(self.rx_btn)
+        self.rx_btn.setMinimumHeight(36)
+        self.rx_export_btn = QPushButton("Exportar…")
+        self.rx_export_btn.setMinimumHeight(36)
+        self.rx_export_btn.setEnabled(False)
+        self.rx_export_btn.setToolTip("Aplica las celdas editadas en el mapa (si hay) y guarda la prescripción "
+                                      "para el monitor elegido.")
+        row.addWidget(self.rx_btn, 3)
+        row.addWidget(self.rx_export_btn, 2)
+        bl.addLayout(row)
         self.rx_status = label("", "hint")
         bl.addWidget(self.rx_status)
         # edición a mano de celdas de la grilla sobre la prescripción generada (pedido del usuario, 2026-11-17)
@@ -1224,11 +1659,6 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.edit_lbl)
         self.edit_btn.toggled.connect(self._edit_mode_toggled)
         self.edit_clear_btn.clicked.connect(self.clear_cell_edits)
-        self.rx_export_btn = QPushButton("Exportar prescripción…")
-        self.rx_export_btn.setEnabled(False)
-        self.rx_export_btn.setToolTip("Aplica las celdas editadas en el mapa (si hay) y guarda la prescripción "
-                                      "para el monitor elegido.")
-        bl.addWidget(self.rx_export_btn)
         lay.addWidget(box)
         lay.addStretch(1)
         # self.cards/self.status/self.c_boxes ya no viven acá: "5. Resultado" lo reemplaza la barra de
@@ -1300,43 +1730,61 @@ class MainWindow(QMainWindow):
         if not on:
             for c in self.cards.values():
                 c.set("—")
+            self.cards["weed"].set_label("Con malezas")
             self.status.setText("")
+            self.status_origin.setText("")
         self._refresh_sections()
 
     def _refresh_sections(self):
-        """Badges de las 4 secciones plegables (REDISENO_UI.md 3.2): de las mismas condiciones que ya
-        dibujan self.perim_lbl, detect_btn, apply_btn y rx_status. El texto cambia, no solo el color."""
+        """Estado de los 4 pasos: tilde, una línea de resumen (etapa 3, 2026-11-29) y el badge solo para lo que pide
+        atención ("Sin aplicar") o confirma un resultado ("Generada"). Salen de las mismas condiciones que dibujan
+        perim_lbl, detect_btn, apply_btn y rx_status. El texto cambia, no solo el color."""
         if not self.lots:
-            area = ""  # sin perímetro: antes decía "Todo el orto"; se sacó a pedido del usuario (2026-11-17)
+            area = "Perímetro o recorte (opcional)"  # sin perímetro no hay badge (pedido del usuario, 2026-11-17)
         elif self.lots["manual"]:
             area = "Recorte dibujado"
         else:
             n = len(self.lots["gdf"])
             area = f"Perímetro: {n} lote{'s' if n != 1 else ''}"
-        self.area_section.set_badge(area)
+        self.area_section.set_summary(area)
+        self.area_section.set_badge("")
         self.area_section.set_done(bool(self.ortho()))
 
         detecting = self.progress.isVisible()
         if detecting:
-            badge = "Detectando…"
+            det = "Detectando…"
         elif self.detect_queued:
-            badge = "En espera"  # se tocó Detectar y el orto a resolución completa todavía se prepara
+            det = "En espera: el orto se está preparando"  # se tocó Detectar y el orto todavía se prepara
+        elif self.det and self.det.get("ms"):
+            det = "NDVI, sin modelo"
+        elif self.det:
+            # runs/<modelo>/weights/best.pt -> "<modelo>"
+            model = Path(self.det["weights"]).parent.parent.name if self.det["weights"] else ""
+            det = f"{len(self.det['raw'])} detecciones" + (f" · modelo {model}" if model else "")
         else:
-            badge = "Completa" if self.det else "Pendiente"
-        self.detect_section.set_badge(badge)
+            det = "Modelo y verde (ExG)"
+        self.detect_section.set_summary(det)
+        self.detect_section.set_badge("")
         self.detect_section.set_done(bool(self.det) and not detecting)
 
         if self.det is None:  # nada que aplicar todavía: ni "sin aplicar" ni "aplicado" es correcto
-            self.settings_box.set_badge("Pendiente")
+            self.settings_box.set_summary("Confianza, verde y áreas mínimas")
+            self.settings_box.set_badge("")
             self.settings_box.set_done(False)
             self.apply_warn.setVisible(False)
         else:
             sin_aplicar = self.apply_btn.isEnabled()
-            self.settings_box.set_badge("Sin aplicar" if sin_aplicar else "Aplicado", warn=sin_aplicar)
+            self.settings_box.set_summary(f"{len(self.polys)} polígonos" if self.polys is not None
+                                          else "Calculando polígonos…")
+            self.settings_box.set_badge("Sin aplicar" if sin_aplicar else "", warn=sin_aplicar)
             self.settings_box.set_done(not sin_aplicar)
             self.apply_warn.setVisible(sin_aplicar)  # pie fijo (REDISENO_UI.md 3.5)
 
-        self.rx_box.set_badge("Generada" if self.rx is not None else "Pendiente")
+        if self.rx is not None:
+            self.rx_box.set_summary(f"{len(self.rx)} zonas")
+        else:
+            self.rx_box.set_summary("Zonas, dosis y archivo para el monitor")
+        self.rx_box.set_badge("Generada" if self.rx is not None else "")
         self.rx_box.set_done(self.rx is not None)
 
     # ---------- utilidades ----------
@@ -1396,9 +1844,19 @@ class MainWindow(QMainWindow):
     def open_ortho(self):
         start = os.path.join(self.cfg["root"], "data", "orthos")
         path, _ = QFileDialog.getOpenFileName(self, "Abrir ortomosaico", start, "GeoTIFF (*.tif *.tiff)")
-        if not path:
+        if path:
+            self.open_ortho_path(path)
+
+    def open_ortho_path(self, path):
+        """Abre un orto (diálogo, recientes o arrastrado a la ventana). Mientras se reproyecta otro no se puede."""
+        if not self.open_btn.isEnabled():
+            QMessageBox.information(self, "Abrir ortomosaico", "Esperá a que termine de prepararse el ortomosaico actual.")
             return
         path = os.path.normpath(path)
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Abrir ortomosaico", f"No encuentro el archivo:\n{path}")
+            self._refresh_recent()
+            return
         idx = self.ortho_combo.findData(path)
         if idx < 0:
             self.ortho_combo.addItem(os.path.basename(path), path)
@@ -1641,6 +2099,7 @@ class MainWindow(QMainWindow):
 
     def on_selection_changed(self, *_):
         selected = self.ortho_combo.currentData()
+        self.right_stack.setCurrentIndex(1 if selected else 0)  # sin orto: pantalla de inicio
         if selected and selected != self._sections_opened_for:  # orto nuevo: abrir 1 y 2 (REDISENO_UI.md 3.2)
             self._sections_opened_for = selected
             self.area_section.set_open(True)
@@ -1718,7 +2177,16 @@ class MainWindow(QMainWindow):
         for k, v in {"Tamaño": f"{info['ancho']} x {info['alto']} px", "Resolución": res,
                      "Bandas": f"{info['bandas']} ({info['dtype']})", "CRS": info["crs"]}.items():
             self.info_lbls[k].setText(v)
-        self.info_row.show()
+        selected = self.ortho_combo.currentData()
+        name = os.path.basename(selected or path)
+        meta = f"{res} · {info['ancho']} × {info['alto']} px · {info['crs']}"
+        self.chip_name.setText(name if len(name) <= 48 else name[:45] + "…")
+        self.chip_meta.setText(meta)
+        self.file_chip.setToolTip(f"{selected or path}\nBandas: {info['bandas']} ({info['dtype']})")
+        self.file_chip.show()
+        self.header_sep.show()
+        if selected:
+            self._add_recent(selected, f"{res} · {info['ancho']} × {info['alto']} px")
 
         train_res = self.cfg["predict"].get("train_resolution_m")
         msg, kind = "", "warn"
@@ -1961,19 +2429,22 @@ class MainWindow(QMainWindow):
             weed_ha = polys["area_m2"].sum() / 1e4 if n else 0.0
             origen = "polígonos detectados, sin buffer"
         lot_ha = self.lot_m2 / 1e4
+        self.cards["weed"].set_label("Zona de aplicación" if self.rx is not None else "Con malezas")
         self.cards["total"].set(f"{lot_ha:,.2f} ha")
         self.cards["weed"].set(f"{weed_ha:,.2f} ha")
         self.cards["clean"].set(f"{max(lot_ha - weed_ha, 0):,.2f} ha")
         self.cards["pct"].set(f"{100 * weed_ha / lot_ha:.1f} %" if lot_ha else "—")
+        self.cards["pct"].set_fraction(weed_ha / lot_ha if lot_ha else 0)
         self.cards["total"].setToolTip("Perímetro del lote cargado o, sin perímetro, el área con datos del orto.")
         for k in ("weed", "clean", "pct"):
             self.cards[k].setToolTip(f"Calculado con: {origen}.")
+        self.status_origin.setText(f"Hectáreas según {origen}")
         if self.det.get("ms"):
-            self.status.setText(f"Hectáreas con malezas según: {origen}.\n{n} manchas de vegetación por NDVI "
-                                "(orto multiespectral, sin modelo).")
-            return
-        self.status.setText(f"Hectáreas con malezas según: {origen}.\n{n} polígonos de {len(self.final)} "
-                            f"detecciones con confianza ≥ {self.applied_conf:.2f} (de {len(self.det['raw'])} crudas)")
+            self.status.setText(f"{n} manchas de vegetación por NDVI (orto multiespectral, sin modelo)")
+        else:
+            self.status.setText(f"{n} polígonos de {len(self.final)} detecciones con confianza ≥ "
+                                f"{self.applied_conf:.2f} (de {len(self.det['raw'])} crudas)")
+        self._refresh_sections()  # resúmenes de los pasos: cantidad de polígonos, zonas de la prescripción
 
     # ---------- 4. prescripción ----------
 
@@ -2062,7 +2533,7 @@ class MainWindow(QMainWindow):
         self.rx_export_btn.setEnabled(False)
         for i in range(2):
             self.rx_table.item(i, 2).setText("—")
-        self.rx_box.set_badge("Pendiente")
+        self.rx_box.set_badge("")
         self.rx_box.set_done(False)
 
     # ---------- edición de celdas sobre la prescripción ----------
@@ -2211,8 +2682,8 @@ class MainWindow(QMainWindow):
             self.rx_box.set_done(True)
             self.rx_btn.setText("Generar prescripción")
             s, u = summary(rx, boundary.area), args["unit"]
-            self.rx_table.item(0, 2).setText(f"{s['maleza_ha']:.2f}")
-            self.rx_table.item(1, 2).setText(f"{s['fondo_ha']:.2f}" if s["fondo_ha"] else "—")
+            self.rx_table.item(0, 2).setText(f"{s['maleza_ha']:.2f} ha")
+            self.rx_table.item(1, 2).setText(f"{s['fondo_ha']:.2f} ha" if s["fondo_ha"] else "—")
             prod_u = u.split("/")[0]
             status = f"Producto total: {s['maleza_producto'] + s['fondo_producto']:,.1f} {prod_u}"
             if PROFILES[key].format == "shp":
@@ -2390,6 +2861,7 @@ class MainWindow(QMainWindow):
             return
         print("El mapa no tiene WebGL2: uso el mapa de Leaflet (más lento con muchos polígonos).")
         self._leaflet = True
+        self.c_boxes.show()
         self._map_state = None
         self.render_map()
 
@@ -2410,6 +2882,8 @@ def main(cfg, config_path):
             pass
     app = QApplication.instance() or QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(LOGO_PATH)))
+    if FONT_PATH.exists() and QFontDatabase.addApplicationFont(str(FONT_PATH)) >= 0:
+        app.setFont(QFont(FONT_FAMILY, 10))
     app.setOrganizationName("deteccion-maleza")  # para que QSettings (modo Básico/Avanzado) tenga una ruta fija
     app.setApplicationName("Detección de malezas")
     app.setStyle("Fusion")

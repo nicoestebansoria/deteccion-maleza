@@ -39,6 +39,7 @@ PASS_PREFIX = "PASADA_MARCADA:"  # ídem para la flecha de la pasada: [[latA, lo
 PASS_COLOR = "#ffeb3b"
 CELL_PREFIX = "CELDA_CLICK:"  # click en el mapa con la edición de celdas activa: [lat, lon]
 NO_WEBGL = "MAPA_SIN_WEBGL"  # la página de MapLibre avisa que no hay WebGL2: la app carga la de Leaflet
+BOXES_PREFIX = "CAJAS:"  # casilla "Mostrar cajas del modelo" de la leyenda del mapa: "1" o "0"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 GRID_STYLE = {"color": "#ffffff", "weight": 0.8, "opacity": 0.45}  # líneas de la grilla de edición
 CELL_ADDED_STYLE = {"color": "#ffffff", "weight": 2.5, "fill": False}  # celda agregada a mano
@@ -379,6 +380,15 @@ def available_weights(cfg):
 
 # ---------- mapa ----------
 
+def _inter_b64():
+    path = os.path.join(os.path.dirname(__file__), "assets", "fonts", "Inter.ttf")
+    if not os.path.exists(path):
+        return ""
+    import base64
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+
 def build_map_page():
     """Página del mapa (HTML) con MapLibre GL, vacía: se carga una sola vez y después la app le manda las capas
     (ortho_js, layer_js). Dibuja con la placa de video (WebGL2): el zoom y el arrastre quedan fluidos con miles de
@@ -390,6 +400,7 @@ def build_map_page():
             return f.read()
 
     cfg = {"drawn_prefix": DRAWN_PREFIX, "pass_prefix": PASS_PREFIX, "cell_prefix": CELL_PREFIX, "no_webgl": NO_WEBGL,
+           "boxes_prefix": BOXES_PREFIX,
            "sat_url": SAT_URL, "pass_color": PASS_COLOR, "hint_style": HINT_STYLE, "lot_label_style": LOT_LABEL_STYLE,
            "center": [-34.6, -60.0], "zoom": 5,  # = zoom 6 de Leaflet
            "styles": {"grid": GRID_STYLE, "added": CELL_ADDED_STYLE, "removed": CELL_REMOVED_STYLE}}
@@ -397,7 +408,9 @@ def build_map_page():
     parts = {"__CFG__": json.dumps(cfg, ensure_ascii=False).replace("</", "<\\/"),
              "__MAPLIBRE_CSS__": read("vendor", "maplibre", "maplibre-gl.css"),
              "__MAPLIBRE_JS__": read("vendor", "maplibre", "maplibre-gl.js"),
-             "__MAPA_JS__": read("mapa.js")}
+             "__MAPA_JS__": read("mapa.js"),
+             # Inter, la letra de la app (assets/fonts, OFL): embebida por la misma razón que MapLibre
+             "__INTER_B64__": _inter_b64()}
     # un solo reemplazo por marcador, de una pasada: el código embebido no se vuelve a revisar
     return re.sub("|".join(parts), lambda m: parts[m.group(0)], read("mapa.html"))
 

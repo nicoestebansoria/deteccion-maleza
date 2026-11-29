@@ -7,29 +7,52 @@
 <!-- MapLibre y mapa.js van embebidos (build_map_page): el visor de Qt no deja que una página local cargue otros
      archivos locales (LocalContentCanAccessFileUrls viene apagado). -->
 <style>__MAPLIBRE_CSS__</style>
+<style>@font-face { font-family: Inter; font-weight: 100 900; src: url(data:font/ttf;base64,__INTER_B64__) format("truetype"); }</style>
 <style>
   html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: #20242a; }
-  body { font: 13px system-ui, "Segoe UI", sans-serif; }
-  .maplibregl-ctrl-group button { width: 32px; height: 32px; }
-  .maplibregl-ctrl-group button.activo { background: #00e5ff33; }
+  body { font: 13px Inter, "Segoe UI", system-ui, sans-serif; }
+  /* Controles oscuros, como el resto de la app (etapa 3, 2026-11-29): sobre la imagen se leen mejor que los
+     blancos de MapLibre y no desentonan con el tema. */
+  .maplibregl-ctrl-group { background: rgba(24,24,24,.92); border: 1px solid #333; border-radius: 8px;
+                           box-shadow: none !important; overflow: hidden; }
+  .maplibregl-ctrl-group button { width: 34px; height: 34px; color: #E6E6E6; }
+  .maplibregl-ctrl-group button + button { border-top: 1px solid #333; }
+  .maplibregl-ctrl-group button:not(:disabled):hover { background: rgba(122,162,247,.18); }
+  .maplibregl-ctrl-group button .maplibregl-ctrl-icon { filter: invert(.92); }
+  .maplibregl-ctrl-group button.activo { background: rgba(0,229,255,.22); }
   .capas { position: relative; }
-  .capas-btn { display: flex; align-items: center; justify-content: center; color: #333; }
-  .capas-lista { display: none; padding: 8px 10px; min-width: 190px; }
+  .maplibregl-ctrl-group button.capas-btn { width: auto; padding: 0 12px; display: flex; align-items: center; gap: 7px;
+                                            font: 500 13px Inter, "Segoe UI", system-ui, sans-serif; }
+  .capas-lista { display: none; padding: 10px 12px; min-width: 200px; }
   .capas.abierto .capas-btn { display: none; }
   .capas.abierto .capas-lista { display: block; }
-  .capas-lista label { display: flex; align-items: center; gap: 6px; padding: 2px 0; cursor: pointer;
-                       white-space: nowrap; color: #222; }
-  .capas-sep { border-top: 1px solid #ddd; margin: 5px 0; }
-  .dibujo button { display: flex; align-items: center; justify-content: center; color: #333; }
-  .dibujo-acciones { display: none; position: absolute; left: 54px; top: 92px; z-index: 2; gap: 1px;
-                     border-radius: 4px; overflow: hidden; box-shadow: 0 0 0 2px rgba(0,0,0,.1); }
-  .dibujo-acciones button { border: 0; background: #919187; color: #fff; padding: 6px 10px; font: inherit;
+  .capas-lista label { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer;
+                       white-space: nowrap; color: #E6E6E6; }
+  .capas-lista input, .leyenda input { accent-color: #7AA2F7; margin: 0; }
+  .capas-sep { border-top: 1px solid #333; margin: 6px 0; }
+  .dibujo button { display: flex; align-items: center; justify-content: center; }
+  .dibujo-acciones { display: none; position: absolute; left: 56px; top: 92px; z-index: 2; gap: 1px;
+                     border-radius: 8px; overflow: hidden; border: 1px solid #333; background: #333; }
+  .dibujo-acciones button { border: 0; background: rgba(24,24,24,.95); color: #E6E6E6; padding: 8px 12px; font: inherit;
                             cursor: pointer; }
-  .dibujo-acciones button:hover { background: #a0a098; }
-  .tip .maplibregl-popup-content { padding: 5px 8px; font-size: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
+  .dibujo-acciones button:hover { background: #2C2C2C; }
+  .leyenda { position: absolute; left: 10px; bottom: 38px; z-index: 2; display: none; flex-direction: column; gap: 7px;
+             padding: 11px 13px; min-width: 210px; background: rgba(24,24,24,.92); border: 1px solid #333;
+             border-radius: 10px; color: #E6E6E6; }
+  .leyenda-titulo { font-size: 12px; font-weight: 500; color: #A3A3A3; }
+  .leyenda-item { display: flex; align-items: center; gap: 9px; }
+  .leyenda .sw { width: 14px; height: 14px; box-sizing: border-box; border: 2px solid; border-radius: 3px; flex: none; }
+  .leyenda .sw-line { width: 16px; height: 3px; border-radius: 2px; flex: none; }
+  .leyenda-cajas { display: flex; align-items: center; gap: 8px; padding-top: 7px; border-top: 1px solid #333;
+                   color: #C8C8C8; cursor: pointer; }
+  .maplibregl-ctrl-scale { background: rgba(24,24,24,.75); color: #E6E6E6; border-color: #E6E6E6; }
+  .maplibregl-ctrl-attrib.maplibregl-compact { background: rgba(24,24,24,.75); color: #DADADA; }
+  .maplibregl-ctrl-attrib a { color: #DADADA; }
+  .tip .maplibregl-popup-content { padding: 7px 10px; font-size: 12px; background: #1E1E1E; color: #E6E6E6;
+                                   border: 1px solid #333; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.4); }
   .tip .maplibregl-popup-tip { display: none; }
-  .tip th { text-align: left; padding-right: 6px; font-weight: 600; }
-  .tip td { text-align: left; }
+  .tip th { text-align: left; padding: 1px 10px 1px 0; font-weight: 500; color: #A3A3A3; }
+  .tip td { text-align: left; font-weight: 500; }
 </style>
 </head>
 <body>

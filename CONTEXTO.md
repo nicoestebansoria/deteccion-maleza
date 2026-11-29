@@ -136,7 +136,9 @@ después de este arreglo puntual — haría falta reabrirla para confirmarlo a o
 ## Pipeline actual de la app
 
 Ventana Qt: panel izquierdo con pestaña Detección y mapa MapLibre GL (antes Leaflet/folium, ver abajo) en un
-QWebEngineView a la derecha. Los cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan
+QWebEngineView a la derecha. Interfaz pulida en la etapa 3 (2026-11-29, REDISENO_UI.md sección 8): letra Inter
+incluida, íconos propios (`iconos.py`), barra superior con el orto y menú de configuración, pantalla de inicio con
+recientes y arrastrar-soltar, resúmenes por paso, leyenda en el mapa y prescripción en bloques. Los cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan
 con un debounce de 400 ms.
 
 Mapa MapLibre GL y fluidez (2026-11-29, etapa 2 del plan; ver "Fluidez del mapa" más abajo): la página es
@@ -227,8 +229,8 @@ chicos.
      575-2544 ms a 15-18 ms por tesela, z18 de 364-1041 a ~50 ms, z22 igual (~30 ms). Diferencia de color media con la
      versión anterior 2-7/255 (a ojo iguales). En la app, una pantalla de 35 teselas en z19 o z21: 0.7-0.8 s.
      `outputs/_vista_mapa/` no se limpia sola: se puede borrar entera, se rearma al abrir cada orto.
-     Etapas siguientes propuestas: MapLibre GL en lugar de Leaflet (hecho, ver abajo), rediseño de la interfaz,
-     instaladores por SO.
+     Etapas siguientes propuestas: MapLibre GL en lugar de Leaflet (hecho, ver abajo), rediseño de la interfaz (hecho:
+     REDISENO_UI.md sección 8), instaladores por SO.
    - **Fluidez del mapa (2026-11-29, medido en la app con un monitor de trabas del hilo principal):** el visor de Qt
      dibuja el mapa a través del hilo principal de Python: si ese hilo está ocupado o no consigue el GIL, el mapa se
      congela, sea Leaflet o MapLibre. Causas encontradas en mi_lote_ortomosaico3 (25000 x 16000 px, 1611 polígonos):
