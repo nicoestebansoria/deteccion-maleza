@@ -21,6 +21,23 @@ dependencies = [
 label = ["jupyterlab", "ipywidgets", "jupyter_bbox_widget"]
 # inferencia acelerada en CPU/GPU Intel (Arc) vía OpenVINO
 openvino = ["openvino>=2024.0"]
+# PyTorch para CPU (PyPI) o con CUDA para placas NVIDIA. abrir_app.bat elige solo:
+# --extra cuda si encuentra nvidia-smi, --extra cpu si no. Son excluyentes (conflicts abajo).
+cpu = ["torch", "torchvision"]
+cuda = ["torch", "torchvision"]
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", extra = "cuda" }]
+torchvision = [{ index = "pytorch-cu130", extra = "cuda" }]
+
+[[tool.uv.index]]
+# cu130 necesita driver NVIDIA con CUDA 13.0 o más (nvidia-smi lo muestra arriba a la derecha)
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [project.scripts]
 maleza = "maleza.cli:main"

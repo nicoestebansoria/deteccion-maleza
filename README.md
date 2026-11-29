@@ -6,10 +6,18 @@ Porteado del notebook de Colab (original en [legacy/yolo_limpio.py](legacy/yolo_
 ## Instalación
 
 ```powershell
-uv sync                    # entorno base (torch CPU)
+uv sync --extra cpu        # entorno base con PyTorch para CPU
+uv sync --extra cuda       # ídem con PyTorch CUDA 13.0 (placa NVIDIA, driver con CUDA >= 13.0)
 uv sync --extra label      # + Jupyter y BBoxWidget para etiquetar
 uv sync --extra openvino   # + OpenVINO (inferencia más rápida en CPU/GPU Intel)
 ```
+
+`cpu` y `cuda` son excluyentes. No hace falta elegir a mano: `abrir_app.bat` busca `nvidia-smi` y sincroniza
+el que corresponde antes de abrir la app. La app usa la GPU sola si está (`device: auto`). En una RTX 3070 el
+modelo tarda ~40 ms por tile de 1024 px, contra ~1.1 s en CPU.
+
+Ojo: `uv run` y `uv sync` sin `--extra cuda` vuelven a dejar PyTorch para CPU. En una PC con NVIDIA usar
+`uv run --extra cuda maleza app`, o el .bat. Volver a cambiar es rápido porque uv guarda los paquetes en caché.
 
 Si tenés un entorno de conda activo, uv avisa que ignora `VIRTUAL_ENV`. Es normal.
 

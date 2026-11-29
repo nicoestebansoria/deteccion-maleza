@@ -59,6 +59,11 @@ después de este arreglo puntual — haría falta reabrirla para confirmarlo a o
 ## Entorno
 
 - Venv con uv (`.venv`, Python 3.12). Torch en CPU: no hay CUDA (Intel Ultra 7 155H + Arc iGPU).
+- GPU (2026-11-29): extras excluyentes `cpu` / `cuda` en pyproject (cuda = índice `pytorch-cu130`, torch
+  2.14.1+cu130; cpu = PyPI, torch 2.15). `abrir_app.bat` detecta `nvidia-smi` y corre `uv sync --extra cuda|cpu`
+  antes de abrir; si el sync falla (sin internet o entrenamiento corriendo) abre igual. Probado en una PC con
+  RTX 3070 (driver 591.74, CUDA 13.1): ~40 ms/tile de 1024 px en GPU contra ~1.1 s en CPU. `uv run` sin
+  `--extra cuda` vuelve torch a CPU.
 - Abrir la app: doble click en `abrir_app.bat`, o `.venv/Scripts/python -m maleza app`.
   El .bat usa pythonw (sin consola) y los mensajes van a `outputs/app.log`.
   Mientras corre un entrenamiento, `uv run` falla porque Windows bloquea `maleza.exe`: usar
