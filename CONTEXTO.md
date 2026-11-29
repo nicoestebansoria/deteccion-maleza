@@ -135,12 +135,24 @@ después de este arreglo puntual — haría falta reabrirla para confirmarlo a o
 
 ## Pipeline actual de la app
 
-Ventana Qt: panel izquierdo con pestaña Detección y mapa Leaflet (armado con folium) en un QWebEngineView a la
-derecha. Los cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan
+Ventana Qt: panel izquierdo con pestaña Detección y mapa MapLibre GL (antes Leaflet/folium, ver abajo) en un
+QWebEngineView a la derecha. Los cálculos largos (vista previa, detección, polígonos) corren en hilos (`Task`); los sliders recalculan
 con un debounce de 400 ms.
 
+Mapa MapLibre GL y fluidez (2026-11-29, etapa 2 del plan; ver "Fluidez del mapa" más abajo): la página es
+`mapa.build_map_page` (`src/maleza/web/mapa.html` + `mapa.js`, MapLibre 5.24.1 guardado en `web/vendor/maplibre`,
+verificado contra el paquete de npm). Va todo embebido en un HTML de ~1.1 MB porque el visor de Qt no deja que una
+página local cargue otros archivos locales (`LocalContentCanAccessFileUrls` viene apagado): ya no se baja nada de
+internet salvo el satélite. Misma interfaz JS que antes (`window.maleza.set/setOrtho/showBoxes/setEdit/startDraw`,
+`malezaPickPass`, prefijos de consola), así app.py casi no cambió. Dibujo del recorte, flecha de la pasada, edición de
+celdas, control de capas y tooltips están hechos a mano en mapa.js (MapLibre no trae dibujo). Ojo: zoom de MapLibre
+= zoom de Leaflet - 1; los `min_zoom`/`native_zoom` de las teselas (256 px) van tal cual a las fuentes.
+Sin WebGL2 la página avisa `MAPA_SIN_WEBGL` y la app carga la de Leaflet de antes (`mapa.build_leaflet_map`,
+`_map_without_webgl`). `window.malezaMap` expone el mapa para pruebas. El servidor de teselas manda CORS y, fuera del
+orto, una tesela transparente (con 404 MapLibre anotaba errores).
+
 Mapa sin recargas (2026-11-19, a pedido del usuario por los lags al pasar de paso y al mover el mapa): la página
-(`mapa.build_base_map`) se carga una sola vez. `MainWindow.render_map` le manda por `runJavaScript` solo las capas
+(hoy `mapa.build_map_page`; entonces `build_base_map`, Leaflet) se carga una sola vez. `MainWindow.render_map` le manda por `runJavaScript` solo las capas
 que cambiaron (`_push` compara por identidad el GeoDataFrame de cada capa); del lado JS, `window.maleza.set`,
 `setOrtho`, `showBoxes` y `setEdit` (en `mapa._MapBridge`). Los polígonos se dibujan en canvas (`prefer_canvas`)
 y no en SVG; el orden de las capas lo mantiene `reorder()` con `bringToFront`. Las coordenadas van con 7
@@ -170,7 +182,8 @@ chicos.
 
 1. **Ortomosaico:** la app arranca vacía (2026-11-09: ya no lista `data/orthos`); se abre con **Abrir…** desde
    cualquier carpeta. Debajo se muestran tamaño, resolución, bandas y CRS, con avisos si algo no cuadra.
-   El recorte se hace con un perímetro cargado o **dibujado en el mapa** (polígono o rectángulo, Leaflet.draw): el mapa
+   El recorte se hace con un perímetro cargado o **dibujado en el mapa** (polígono o rectángulo, herramienta propia de
+   mapa.js; con el respaldo de Leaflet, Leaflet.draw): el mapa
    avisa por la consola de JS (`mapa.DRAWN_PREFIX`, `MapPage`) y `lote.drawn_lot` lo convierte en una capa de un lote.
    **Vista rápida y preparación en segundo plano (2026-11-17, pedido del usuario):** el mapa ya no espera al orto
    a resolución completa. La vista previa sale del archivo elegido (aunque esté en grados) y, con recorte,
@@ -214,7 +227,24 @@ chicos.
      575-2544 ms a 15-18 ms por tesela, z18 de 364-1041 a ~50 ms, z22 igual (~30 ms). Diferencia de color media con la
      versión anterior 2-7/255 (a ojo iguales). En la app, una pantalla de 35 teselas en z19 o z21: 0.7-0.8 s.
      `outputs/_vista_mapa/` no se limpia sola: se puede borrar entera, se rearma al abrir cada orto.
-     Etapas siguientes propuestas: MapLibre GL en lugar de Leaflet, rediseño de la interfaz, instaladores por SO.
+     Etapas siguientes propuestas: MapLibre GL en lugar de Leaflet (hecho, ver abajo), rediseño de la interfaz,
+     instaladores por SO.
+   - **Fluidez del mapa (2026-11-29, medido en la app con un monitor de trabas del hilo principal):** el visor de Qt
+     dibuja el mapa a través del hilo principal de Python: si ese hilo está ocupado o no consigue el GIL, el mapa se
+     congela, sea Leaflet o MapLibre. Causas encontradas en mi_lote_ortomosaico3 (25000 x 16000 px, 1611 polígonos):
+     `rasterio.features.shapes` retiene el GIL todo el cálculo (4.7-7.5 s), `np.maximum.at`/`np.bincount` sobre todo el
+     orto en `green_components` (1.2 s) y el GeoJSON de los polígonos armado en el hilo principal (2 s, 8.3 MB porque
+     los contornos siguen el píxel). Arreglos: `polygonize._shapes_by_strips` (franjas de 128 filas en coordenadas de
+     píxel, se unen sin costuras y se pasan a metros; también en `polygonize_ndvi`), `_rows_maximum_at`/`_rows_bincount`,
+     GeoJSON de polys/cajas/prescripción armado en el hilo de fondo (`MainWindow._layer_cache`, `_layer_text`) y
+     polígonos simplificados a 5 cm solo para el mapa (`mapa.DISPLAY_TOL_M`; 1.9 MB, área ~1%). Resultados: trabas
+     durante la detección 9.6 s → 1.0 s (peor 4.7 → 0.65 s), polígonos al mapa 4.8 s → 90 ms, fluidez después de
+     detectar 1-9 → 43 cuadros/s; Lote 28: 59 cuadros/s. Mismos resultados que antes: manchas, áreas y atributos
+     idénticos; contornos con diferencias de simplificación (mediana 0%, peor polígono 1.8%) porque el contorno
+     unido por franjas puede arrancar en otro vértice. Leaflet vs MapLibre en esta PC (RTX 3070) daban parecido una vez
+     arreglado lo anterior; MapLibre sigue más suave (sin el tirón al terminar el zoom, capas más rápidas, zoom
+     continuo). Pendiente: `grid_lines`/`grid_layer` (0.5 s en el hilo principal al generar con grilla), el primer
+     `render_map` (~0.7 s) y `ortho_preview` en ortos grandes (hasta 1.7 s de traba al abrir).
    - `mapa.ortho_preview` (reescrita 2026-11-17): lee el orto ya reducido, por franjas en 8 hilos
      (`_read_reduced`), y reproyecta a EPSG:3857 solo esa imagen chica. Antes reproyectaba el orto entero con
      WarpedVRT y lo leía dos veces: 139 s en Lote26, 146 s en RGB Px 5; ahora 1-2 s, y 6 s en RGB Px 2.5 (1 GB).

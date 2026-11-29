@@ -41,6 +41,15 @@ OVERSAMPLE = 1.5  # se lee el orto a 1.5x la resolución de la tesela y se repro
 MAX_RENDERS = max(2, min(8, os.cpu_count() or 2))  # teselas dibujándose a la vez (cada una ocupa memoria)
 
 
+def _empty_tile():
+    buf = io.BytesIO()
+    Image.new("RGBA", (TILE, TILE), (0, 0, 0, 0)).save(buf, format="WEBP", lossless=True)
+    return buf.getvalue()
+
+
+EMPTY_TILE = _empty_tile()
+
+
 def tile_bounds(z, x, y):
     size = 2 * ORIGIN / 2 ** z
     minx, maxy = -ORIGIN + x * size, ORIGIN - y * size
@@ -98,13 +107,13 @@ class TileServer:
                     body = server.tile(key, int(z), int(x), int(y))
                 except Exception:
                     body = None
-                if body is None:  # fuera del orto o sin datos: Leaflet no dibuja nada
-                    self.send_response(404)
-                    self.end_headers()
-                    return
+                if body is None:  # fuera del orto o sin datos: tesela transparente (con un 404 el mapa anota un error)
+                    body = EMPTY_TILE
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", "image/webp")
+                    # el mapa (MapLibre) pide las teselas con fetch desde una página file://: sin esto CORS las bloquea
+                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Cache-Control", "max-age=3600")
                     self.end_headers()
                     self.wfile.write(body)

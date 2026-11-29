@@ -10,6 +10,8 @@ import rasterio
 from rasterio.enums import Resampling
 from rasterio.features import shapes
 from rasterio.windows import Window, from_bounds
+from affine import Affine
+from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, shape
 from shapely.ops import unary_union
 
@@ -167,7 +169,7 @@ def green_components(ortho_path, cfg):
     areas = npx * px * px
     areas[0] = 0
     # ExG medio de cada mancha: separa plantas (verde intenso) de rastrojo que apenas pasa el umbral
-    mean_exg = np.bincount(labels.ravel(), weights=exg.ravel(), minlength=n) / np.maximum(npx, 1)
+    mean_exg = _rows_bincount(labels, exg, n) / np.maximum(npx, 1)
     # pico de verde ABSOLUTO (2G-R-B, escala 0-255): una planta tiene un núcleo de verde intenso. No se usa el ExG
     # normalizado porque en las sombras oscuras del rastrojo el divisor (R+G+B) es chico y un leve tinte verdoso
     # da valores altos: en la revisión manual separó sí/no con AUC 0.90, el absoluto con 0.98.
@@ -177,10 +179,45 @@ def green_components(ortho_path, cfg):
     if kp > 1:
         green_abs = cv2.blur(green_abs, (kp, kp))
     peak_exg = np.full(n, -1e9, np.float32)
-    np.maximum.at(peak_exg, labels.ravel(), green_abs.ravel())
+    _rows_maximum_at(peak_exg, labels, green_abs)
     del green_abs
     print(f"Verde (ExG): {n - 1} manchas a {px:.2f} m/px | {areas.sum():.0f} m²")
     return labels, transform, areas, mean_exg, peak_exg
+
+
+STRIP_ROWS = 128  # filas por franja en los cálculos que retienen el GIL (ver _shapes_by_strips)
+
+
+def _shapes_by_strips(groups, rows=STRIP_ROWS):
+    """{valor: [polígonos]} de las regiones de `groups` (> 0), en coordenadas de píxel (columna, fila).
+
+    rasterio.features.shapes (GDALPolygonize) retiene el GIL todo el cálculo: en un orto de 25000 x 16000 px eran
+    5-7 s con la app entera congelada, mapa incluido (medido 2026-11-29). Por franjas de `rows` filas cada llamada
+    dura unos 50 ms y entre una y otra la interfaz sigue andando. En píxeles los bordes entre franjas coinciden
+    exactos y unary_union los une sin costuras; el que llama pasa el resultado a metros."""
+    geoms = {}
+    for r0 in range(0, groups.shape[0], rows):
+        block = groups[r0:r0 + rows]
+        mask = block > 0
+        if not mask.any():
+            continue
+        for geom, v in shapes(block, mask=mask, transform=Affine.translation(0, r0), connectivity=8):
+            geoms.setdefault(int(v), []).append(shape(geom))
+    return geoms
+
+
+def _rows_maximum_at(out, labels, values, rows=4 * STRIP_ROWS):
+    """np.maximum.at(out, labels, values) por franjas de filas: igual resultado, sin retener el GIL segundos."""
+    for r0 in range(0, labels.shape[0], rows):
+        np.maximum.at(out, labels[r0:r0 + rows].ravel(), values[r0:r0 + rows].ravel())
+
+
+def _rows_bincount(labels, weights, n, rows=4 * STRIP_ROWS):
+    """np.bincount(labels.ravel(), weights=weights.ravel(), minlength=n) por franjas de filas."""
+    out = np.zeros(n, np.float64)
+    for r0 in range(0, labels.shape[0], rows):
+        out += np.bincount(labels[r0:r0 + rows].ravel(), weights=weights[r0:r0 + rows].ravel(), minlength=n)
+    return out
 
 
 def polygonize_green(gdf_boxes, ortho_path, cfg, components=None, include_orphans=False, keep_no_green=False,
@@ -249,12 +286,11 @@ def polygonize_green(gdf_boxes, ortho_path, cfg, components=None, include_orphan
     group_peak = np.full(lut.max() + 1, -1e9, np.float32)
     np.maximum.at(group_peak, lut, peak_exg)
 
-    geoms = {}
-    for geom, v in shapes(groups, mask=groups > 0, transform=transform, connectivity=8):
-        geoms.setdefault(int(v), []).append(shape(geom))
+    geoms = _shapes_by_strips(groups)  # en píxeles; se pasan a metros después de unir las franjas
     if progress:
         progress(2, 3)
 
+    to_world = [transform.a, transform.b, transform.d, transform.e, transform.c, transform.f]
     tol = abs(transform.a) / 2
     max_expand = pc.get("green_max_expand_m", 5.0)
     boxes_geom = list(gdf_boxes.geometry)
@@ -266,7 +302,7 @@ def polygonize_green(gdf_boxes, ortho_path, cfg, components=None, include_orphan
     conf = gdf_boxes["confidence"].to_numpy()
     src_col = gdf_boxes["source"].to_numpy() if "source" in gdf_boxes else np.array(["modelo"] * len(gdf_boxes))
     for gid, parts in geoms.items():
-        poly = unary_union(parts).simplify(tol)
+        poly = affine_transform(unary_union(parts), to_world).simplify(tol)
         if gid >= orphan_base:
             rows.append({"geometry": poly, "confidence": 0.0, "area_m2": poly.area, "source": "exg",
                          "metodo": "verde_sin_deteccion", "n_det": 0, "exg_medio": round(float(group_exg[gid]), 3),

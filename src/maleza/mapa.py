@@ -38,6 +38,8 @@ DRAWN_PREFIX = "RECORTE_DIBUJADO:"  # así avisa el mapa a la app, por la consol
 PASS_PREFIX = "PASADA_MARCADA:"  # ídem para la flecha de la pasada: [[latA, lonA], [latB, lonB]], o null si se cancela
 PASS_COLOR = "#ffeb3b"
 CELL_PREFIX = "CELDA_CLICK:"  # click en el mapa con la edición de celdas activa: [lat, lon]
+NO_WEBGL = "MAPA_SIN_WEBGL"  # la página de MapLibre avisa que no hay WebGL2: la app carga la de Leaflet
+WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 GRID_STYLE = {"color": "#ffffff", "weight": 0.8, "opacity": 0.45}  # líneas de la grilla de edición
 CELL_ADDED_STYLE = {"color": "#ffffff", "weight": 2.5, "fill": False}  # celda agregada a mano
 CELL_REMOVED_STYLE = {"color": "#ffffff", "weight": 1.5, "dashArray": "4 4", "fillColor": "#000000",
@@ -191,7 +193,10 @@ class _MapBridge(MacroElement):
                 showBoxes: function (on) {
                     if (on) { map.addLayer(groups.boxes); reorder(); } else { map.removeLayer(groups.boxes); }
                 },
-                setEdit: function (on) { setEdit(on); }
+                setEdit: function (on) { setEdit(on); },
+                startDraw: function (t) {  // misma llamada que en la página de MapLibre
+                    document.querySelector(".leaflet-draw-draw-" + (t || "polygon"))?.click();
+                }
             };
 
             // ---- flecha de la pasada: click en A, click en B (hacia donde avanza la máquina). Esc cancela ----
@@ -374,9 +379,33 @@ def available_weights(cfg):
 
 # ---------- mapa ----------
 
-def build_base_map():
-    """Página del mapa, vacía: se carga una sola vez y después la app le manda las capas (ortho_js, layer_js). Los
-    polígonos se dibujan en canvas y no en SVG: con miles de polígonos el zoom y el arrastre no se traban."""
+def build_map_page():
+    """Página del mapa (HTML) con MapLibre GL, vacía: se carga una sola vez y después la app le manda las capas
+    (ortho_js, layer_js). Dibuja con la placa de video (WebGL2): el zoom y el arrastre quedan fluidos con miles de
+    polígonos. MapLibre está en web/vendor (no se baja de internet; solo el satélite lo necesita) y va embebido en la
+    página junto con web/mapa.js: el visor no deja cargar archivos locales desde una página local. Sin WebGL2 la
+    página avisa con NO_WEBGL y la app usa build_leaflet_map."""
+    def read(*parts):
+        with open(os.path.join(WEB_DIR, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    cfg = {"drawn_prefix": DRAWN_PREFIX, "pass_prefix": PASS_PREFIX, "cell_prefix": CELL_PREFIX, "no_webgl": NO_WEBGL,
+           "sat_url": SAT_URL, "pass_color": PASS_COLOR, "hint_style": HINT_STYLE, "lot_label_style": LOT_LABEL_STYLE,
+           "center": [-34.6, -60.0], "zoom": 5,  # = zoom 6 de Leaflet
+           "styles": {"grid": GRID_STYLE, "added": CELL_ADDED_STYLE, "removed": CELL_REMOVED_STYLE}}
+    # </ dentro de un <script> cerraría la etiqueta antes de tiempo (los archivos de web/ no lo tienen)
+    parts = {"__CFG__": json.dumps(cfg, ensure_ascii=False).replace("</", "<\\/"),
+             "__MAPLIBRE_CSS__": read("vendor", "maplibre", "maplibre-gl.css"),
+             "__MAPLIBRE_JS__": read("vendor", "maplibre", "maplibre-gl.js"),
+             "__MAPA_JS__": read("mapa.js")}
+    # un solo reemplazo por marcador, de una pasada: el código embebido no se vuelve a revisar
+    return re.sub("|".join(parts), lambda m: parts[m.group(0)], read("mapa.html"))
+
+
+def build_leaflet_map():
+    """Página del mapa con Leaflet (folium), la de antes de MapLibre: queda de respaldo para PCs sin WebGL2. Vacía:
+    se carga una sola vez y después la app le manda las capas (ortho_js, layer_js). Los polígonos se dibujan en canvas
+    y no en SVG: con miles de polígonos el zoom y el arrastre no se traban."""
     m = folium.Map(location=[-34.6, -60.0], zoom_start=6, max_zoom=24, tiles=None, prefer_canvas=True)
     drawn = folium.FeatureGroup(name="Dibujo", control=False).add_to(m)
     _MapBridge(drawn).add_to(m)
@@ -430,7 +459,15 @@ def rx_layer(rx):
     return _geojson(rx, ["zona", "rx", "unidad", "ha"])
 
 
+DISPLAY_TOL_M = 0.05  # simplificación solo para el mapa (los polígonos exportados no cambian)
+
+
 def polys_layer(polys):
+    """Polígonos de maleza para el mapa. Los contornos siguen el borde píxel a píxel: en un orto de 2.7 cm eran 285 mil
+    vértices y 8.3 MB de GeoJSON, que se trababan al mandarlos. Simplificados a 5 cm: ~55 mil vértices y 1.9 MB; el
+    área cambia ~1% y la diferencia solo se ve con el zoom al máximo (2026-11-29)."""
+    if polys is not None and len(polys) and polys.crs is not None and polys.crs.is_projected:
+        polys = polys.assign(geometry=polys.geometry.simplify(DISPLAY_TOL_M, preserve_topology=True))
     return _geojson(polys, ["confidence", "area_m2", "source", "metodo", "verde_pico", "ndvi_pico"])
 
 

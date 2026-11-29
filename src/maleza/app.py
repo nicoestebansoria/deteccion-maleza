@@ -34,9 +34,9 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSp
 from maleza import review as rv
 from maleza.lote import (DRAWN_LABEL, PERIMETER_FILTER, best_lot, clip_ortho, clip_to_perimeter, clipped_path,
                          drawn_lot, is_fresh, lot_perimeter, perimeter_in, read_lots, reproject_to_utm, utm_path)
-from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, PASS_PREFIX, available_weights, boxes_layer, build_base_map,
-                         edits_layer, grid_layer, layer_js, lots_layer, ortho_info, ortho_js, ortho_preview,
-                         pass_layer, polys_layer, rx_layer)
+from maleza.mapa import (CELL_PREFIX, DRAWN_PREFIX, NO_WEBGL, PASS_PREFIX, available_weights, boxes_layer,
+                         build_leaflet_map, build_map_page, edits_layer, grid_layer, layer_js, lots_layer, ortho_info,
+                         ortho_js, ortho_preview, pass_layer, polys_layer, rx_layer)
 from maleza.multiespectral import ndvi_components, polygonize_ndvi
 from maleza.polygonize import clip_border, green_components, ortho_footprint, polygonize_green
 from maleza.predict import detect_ortho, load_model
@@ -272,6 +272,7 @@ class MapPage(QWebEnginePage):
     drawn = Signal(str)
     pass_drawn = Signal(str)  # flecha A -> B de la dirección de la pasada
     cell_clicked = Signal(str)  # [lat, lon] de un click con la edición de celdas activa
+    no_webgl = Signal()  # la página de MapLibre no tiene WebGL2: hay que cargar la de Leaflet
 
     def javaScriptConsoleMessage(self, level, message, line, source):
         if message.startswith(DRAWN_PREFIX):
@@ -280,6 +281,8 @@ class MapPage(QWebEnginePage):
             self.pass_drawn.emit(message[len(PASS_PREFIX):])
         elif message.startswith(CELL_PREFIX):
             self.cell_clicked.emit(message[len(CELL_PREFIX):])
+        elif message == NO_WEBGL:
+            self.no_webgl.emit()
 
 
 class NoWheelOnValues(QObject):
@@ -666,6 +669,9 @@ class MainWindow(QMainWindow):
         # La página del mapa se carga una vez (_load_map_page) y las capas se le mandan por JS (render_map).
         # _map_state: None (muestra un aviso), "loading" o "ready". _map_sent: capa -> lo que ya se le mandó.
         self._map_state, self._map_sent, self._map_url = None, {}, None
+        self._leaflet = False  # True si no hay WebGL2: mapa de Leaflet de respaldo (_map_without_webgl)
+        # GeoJSON de las capas grandes, armado en el hilo de fondo del cálculo que las produce (_layer_text)
+        self._layer_cache = {}
         self.pass_line = None     # ((latA, lonA), (latB, lonB)) dirección de la pasada marcada en el mapa
         self.pass_picking = False  # se está marcando la flecha
 
@@ -723,8 +729,9 @@ class MainWindow(QMainWindow):
         page.drawn.connect(self.on_drawn)
         page.pass_drawn.connect(self.on_pass_drawn)
         page.cell_clicked.connect(self.on_cell_clicked)
+        page.no_webgl.connect(self._map_without_webgl)
         self.view.setPage(page)
-        # el mapa es un .html local que carga Leaflet y el satélite de internet
+        # el mapa es un .html local; el satélite viene de internet
         self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         self.view.loadFinished.connect(self._map_loaded)
         self._show_placeholder("Elegí un ortomosaico para ver el mapa.")
@@ -1452,7 +1459,7 @@ class MainWindow(QMainWindow):
 
     def start_drawing(self):
         """Activa la herramienta de polígono de la barra del mapa, que trae Terminar, Cancelar y Borrar último punto."""
-        self.view.page().runJavaScript("document.querySelector('.leaflet-draw-draw-polygon')?.click();")
+        self.view.page().runJavaScript("window.maleza && window.maleza.startDraw('polygon');")
 
     def on_drawn(self, geometry):
         """Polígono terminado en el mapa: pasa a ser la capa de lotes y se aplica con Recortar, como un perímetro."""
@@ -1920,12 +1927,14 @@ class MainWindow(QMainWindow):
                 polys = clip_border(polys, self.footprints[det["ortho"]], p["pc"]["border_exclude_m"])
             if det.get("perimeter") is not None:
                 polys = clip_to_perimeter(polys, det["perimeter"])
-            return det, final, polys, p["conf"], self.lot_boundary(det).area
+            texts = {"polys": (polys, polys_layer(polys)), "boxes": (final, boxes_layer(final))}
+            return det, final, polys, p["conf"], self.lot_boundary(det).area, texts
 
         def done(res):
             self.poly_busy = False
-            d, final, polys, conf, lot_m2 = res
+            d, final, polys, conf, lot_m2, texts = res
             if d is self.det:
+                self._layer_cache.update(texts)
                 self.final, self.polys, self.applied_conf, self.lot_m2 = final, polys, conf, lot_m2
                 self.clear_prescription()  # se generó con los polígonos anteriores
                 self.show_metrics()
@@ -2188,14 +2197,15 @@ class MainWindow(QMainWindow):
                     cached = self.rx_base = (polys, args, build_prescription(polys, base, **args))
             rx, boundary = adapt_to_monitor(cached[2], base, key, args["unit"], min_patch, grid_m,
                                              heading, edits=edits, weed_rate=args["rx_weed"])
-            return polys, boundary, rx
+            return polys, boundary, rx, rx_layer(rx)
 
         def done(res):
             self.rx_btn.setEnabled(True)
-            p, boundary, rx = res
+            p, boundary, rx, rx_text = res
             if job_id != self.rx_job or p is not self.polys:  # se pidió otra o cambiaron los polígonos mientras se calculaba
                 return
             self.rx, self.rx_boundary, self.rx_edits = rx, boundary, edit_state
+            self._layer_cache["rx"] = (rx, rx_text)
             self.edit_btn.setEnabled(True)
             self.rx_box.set_badge("Generada")
             self.rx_box.set_done(True)
@@ -2303,9 +2313,9 @@ class MainWindow(QMainWindow):
         self._push("lots", (lots, chosen), lambda: layer_js("lots", lots_layer(
             lots.assign(elegido=[i == chosen for i in range(len(lots))]) if lots is not None else None)))
         rx, polys, boxes = self.rx, self.polys, self.final
-        self._push("rx", (rx,), lambda: layer_js("rx", rx_layer(rx)))
-        self._push("polys", (polys,), lambda: layer_js("polys", polys_layer(polys)))
-        self._push("boxes", (boxes,), lambda: layer_js("boxes", boxes_layer(boxes)))
+        self._push("rx", (rx,), lambda: layer_js("rx", self._layer_text("rx", rx, rx_layer)))
+        self._push("polys", (polys,), lambda: layer_js("polys", self._layer_text("polys", polys, polys_layer)))
+        self._push("boxes", (boxes,), lambda: layer_js("boxes", self._layer_text("boxes", boxes, boxes_layer)))
         boxes_on = self.c_boxes.isChecked()
         self._push("boxes_on", (boxes_on,), lambda: f"window.maleza.showBoxes({'true' if boxes_on else 'false'});")
         pass_line = self.pass_line if self.c_grid.isChecked() else None
@@ -2326,6 +2336,14 @@ class MainWindow(QMainWindow):
             gpd.GeoSeries([c for c, _ in edits], crs=crs) if edits else None, [a for _, a in edits])))
         self._push("edit_on", (edit_on,), lambda: f"window.maleza.setEdit({'true' if edit_on else 'false'});")
 
+    def _layer_text(self, name, obj, build):
+        """GeoJSON de la capa `name` para obj: el que armó el hilo de fondo si es de este mismo objeto; si no, se arma
+        acá (en el hilo de la interfaz, que mientras tanto congela el mapa: en un orto grande ~2 s)."""
+        cached = self._layer_cache.get(name)
+        if cached is not None and cached[0] is obj:
+            return cached[1]
+        return build(obj)
+
     def _push(self, name, ident, make_js):
         """Manda al mapa el JS de make_js() si `ident` cambió desde la última vez para esa capa. ident: tupla con los
         objetos de los que sale la capa (se comparan por identidad: un GeoDataFrame nuevo es otra capa) y valores
@@ -2344,9 +2362,13 @@ class MainWindow(QMainWindow):
 
     def _load_map_page(self):
         self._map_state, self._map_sent = "loading", {}
-        out = os.path.join(self.tmp.name, "mapa.html")
+        out = os.path.join(self.tmp.name, "mapa_leaflet.html" if self._leaflet else "mapa.html")
         if not os.path.exists(out):
-            build_base_map().save(out)
+            if self._leaflet:
+                build_leaflet_map().save(out)
+            else:
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write(build_map_page())
         self._map_url = QUrl.fromLocalFile(out)
         self.view.load(self._map_url)
 
@@ -2361,6 +2383,15 @@ class MainWindow(QMainWindow):
         self.render_map()
         if self.pass_picking and self.c_grid.isChecked():  # se estaba marcando la flecha: sigue marcando
             self.view.page().runJavaScript("window.malezaPickPass && window.malezaPickPass();")
+
+    def _map_without_webgl(self):
+        """Sin WebGL2 (placa o driver viejo) MapLibre no anda: se usa la página de Leaflet de antes."""
+        if self._leaflet:
+            return
+        print("El mapa no tiene WebGL2: uso el mapa de Leaflet (más lento con muchos polígonos).")
+        self._leaflet = True
+        self._map_state = None
+        self.render_map()
 
     def closeEvent(self, event):
         self.tiles.close()

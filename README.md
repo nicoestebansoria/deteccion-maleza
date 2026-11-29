@@ -46,7 +46,8 @@ entrenamiento corriendo: en ese caso `uv run maleza app` falla, porque Windows b
 `maleza.exe` mientras se usa y uv no puede reinstalarlo (se evita con `uv run --no-sync maleza app`).
 
 Panel de controles a la izquierda (pestañas **Detección** y **Entrenamiento**) y mapa a la derecha.
-El mapa usa Leaflet y el satélite de Esri, así que necesita internet para el fondo.
+El mapa usa MapLibre GL (dibuja con la placa de video; viene incluido en `src/maleza/web/vendor`) y el satélite de
+Esri, que necesita internet. En una PC sin WebGL2 la app usa sola el mapa de Leaflet de antes.
 
 1. **Ortomosaico:** la app arranca vacía; se elige con **Abrir…** desde cualquier carpeta
    (no se copia). La app avisa si la

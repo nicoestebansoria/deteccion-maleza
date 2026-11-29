@@ -14,10 +14,11 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.enums import ColorInterp
-from rasterio.features import shapes
 from rasterio.windows import Window
-from shapely.geometry import shape
+from shapely.affinity import affine_transform
 from shapely.ops import unary_union
+
+from maleza.polygonize import _shapes_by_strips
 
 ROLES = {"red": "red", "r": "red", "green": "green", "g": "green", "blue": "blue", "b": "blue",
          "nir": "nir", "nearinfrared": "nir", "rededge": "rededge", "re": "rededge"}
@@ -138,14 +139,13 @@ def polygonize_ndvi(components, mc, crs):
     ok[0] = False
     lut = np.where(ok, np.arange(len(ok), dtype=np.int32), 0).astype(np.int32)
     groups = lut[labels]
-    parts = {}
-    for geom, v in shapes(groups, mask=groups > 0, transform=transform, connectivity=8):
-        parts.setdefault(int(v), []).append(shape(geom))
+    parts = _shapes_by_strips(groups)  # por franjas: shapes de una vez congelaba la app (ver la función)
     del groups
+    to_world = [transform.a, transform.b, transform.d, transform.e, transform.c, transform.f]
     tol = abs(transform.a) / 2
     rows = []
     for l, ps in parts.items():
-        poly = unary_union(ps).simplify(tol)
+        poly = affine_transform(unary_union(ps), to_world).simplify(tol)
         rows.append({"geometry": poly, "confidence": 0.0, "area_m2": poly.area, "source": "ndvi", "metodo": "ndvi",
                      "ndvi_medio": round(float(mean[l]), 3), "ndvi_pico": round(float(peak[l]), 3)})
     print(f"Manchas por NDVI: {len(rows)} (de {len(areas) - 1})")
